@@ -18,6 +18,7 @@ bustra-dbc = { path = "../bustra-dbc" }
 bustra-socketcan = { path = "../bustra-socketcan" }
 bustra-tui = { path = "../bustra-tui" }
 clap.workspace = true
+humantime.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 

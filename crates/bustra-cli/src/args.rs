@@ -1,6 +1,6 @@
-use std::path::PathBuf;
+use std::{path::PathBuf, time::Duration};
 
-use clap::{ArgGroup, Args, Parser, Subcommand};
+use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -25,6 +25,12 @@ pub enum Command {
     Capture(CaptureArgs),
     /// Send one raw CAN frame.
     Send(SendArgs),
+    /// Send a raw CAN frame periodically.
+    Periodic(PeriodicArgs),
+    /// Inspect a Bustra JSONL log without a CAN interface.
+    Inspect(InspectArgs),
+    /// Replay frames from a Bustra JSONL log.
+    Replay(ReplayArgs),
 }
 
 #[derive(Debug, Args)]
@@ -41,6 +47,9 @@ pub struct CaptureArgs {
     /// Decode matching frames with this DBC file.
     #[arg(long)]
     pub dbc: Option<PathBuf>,
+    /// Record matching frames to a Bustra JSONL log.
+    #[arg(short, long)]
+    pub output: Option<PathBuf>,
     /// Stop after this many matching frames.
     #[arg(short, long, value_parser = clap::value_parser!(u64).range(1..))]
     pub count: Option<u64>,
@@ -79,6 +88,89 @@ pub struct SendArgs {
     /// Emit the sent frame as JSON.
     #[arg(long)]
     pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct PeriodicArgs {
+    /// SocketCAN interface, for example vcan0 or can0.
+    #[arg(short, long)]
+    pub interface: String,
+    /// CAN ID in decimal, 0x-prefixed hex, or e:0x123 extended form.
+    #[arg(long)]
+    pub id: String,
+    /// Payload bytes, for example "01 02 ff" or "0102ff".
+    #[arg(long, default_value = "")]
+    pub data: String,
+    /// Time between sends, for example 100ms or 1s.
+    #[arg(long, value_parser = parse_duration)]
+    pub period: Duration,
+    /// Delay before the first send.
+    #[arg(long, default_value = "0s", value_parser = parse_duration)]
+    pub initial_delay: Duration,
+    /// Stop after this many frames; omit to run until Ctrl-C.
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+    pub count: Option<u64>,
+    /// Send CAN FD frames.
+    #[arg(long)]
+    pub fd: bool,
+    /// Enable CAN FD bit-rate switching.
+    #[arg(long, requires = "fd")]
+    pub brs: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct InspectArgs {
+    /// Bustra JSONL log path.
+    pub path: PathBuf,
+    /// Filter expression; repeat the option to OR expressions.
+    #[arg(short, long = "filter")]
+    pub filters: Vec<String>,
+    /// Stop after this many matching frames.
+    #[arg(short, long, value_parser = clap::value_parser!(u64).range(1..))]
+    pub count: Option<u64>,
+    /// Emit JSONL records.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct ReplayArgs {
+    /// Bustra JSONL log path.
+    pub path: PathBuf,
+    /// Target SocketCAN interface.
+    #[arg(short, long)]
+    pub interface: String,
+    /// Replay speed multiplier.
+    #[arg(long, default_value_t = 1.0, value_parser = parse_speed)]
+    pub speed: f64,
+    /// Replay only original Tx frames, or all frames.
+    #[arg(long, value_enum, default_value_t = ReplayDirection::Tx)]
+    pub direction: ReplayDirection,
+    /// Filter expression; repeat the option to OR expressions.
+    #[arg(short, long = "filter")]
+    pub filters: Vec<String>,
+    /// Force opening the target in CAN FD mode.
+    #[arg(long)]
+    pub fd: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum ReplayDirection {
+    Tx,
+    Any,
+}
+
+fn parse_duration(input: &str) -> Result<Duration, String> {
+    humantime::parse_duration(input).map_err(|error| error.to_string())
+}
+
+fn parse_speed(input: &str) -> Result<f64, String> {
+    let value = input.parse::<f64>().map_err(|error| error.to_string())?;
+    if value.is_finite() && value > 0.0 {
+        Ok(value)
+    } else {
+        Err("speed must be a finite number greater than zero".to_owned())
+    }
 }
 
 #[cfg(test)]
@@ -145,5 +237,40 @@ mod tests {
         };
         assert_eq!(args.message.as_deref(), Some("EngineData"));
         assert_eq!(args.signals, ["Speed=12.5"]);
+    }
+
+    #[test]
+    fn parses_periodic_and_replay_timing() {
+        let periodic = Cli::try_parse_from([
+            "bustra",
+            "periodic",
+            "--interface",
+            "vcan0",
+            "--id",
+            "0x123",
+            "--period",
+            "100ms",
+            "--count",
+            "3",
+        ])
+        .unwrap();
+        let Command::Periodic(args) = periodic.command else {
+            panic!("expected periodic command");
+        };
+        assert_eq!(args.period, Duration::from_millis(100));
+        assert_eq!(args.count, Some(3));
+
+        assert!(
+            Cli::try_parse_from([
+                "bustra",
+                "replay",
+                "run.jsonl",
+                "--interface",
+                "vcan0",
+                "--speed",
+                "0"
+            ])
+            .is_err()
+        );
     }
 }

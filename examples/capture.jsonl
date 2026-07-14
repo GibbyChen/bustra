@@ -1,0 +1,4 @@
+{"type":"header","record":{"schema_version":"1.0","created_timestamp_ns":1000000000,"application_version":"0.1.0","channels":["vcan0"],"dbc_files":["vehicle.dbc"]}}
+{"type":"frame","record":{"timestamp_ns":1000000000,"monotonic_offset_ns":0,"interface":"vcan0","direction":"rx","id":{"format":"standard","value":256},"kind":"data","is_fd":false,"bit_rate_switch":false,"error_state_indicator":false,"dlc":8,"data":[1,210,4,251,0,0,0,0]}}
+{"type":"frame","record":{"timestamp_ns":1100000000,"monotonic_offset_ns":100000000,"interface":"vcan0","direction":"rx","id":{"format":"standard","value":256},"kind":"data","is_fd":false,"bit_rate_switch":false,"error_state_indicator":false,"dlc":8,"data":[2,220,4,250,0,0,0,0]}}
+{"type":"summary","record":{"frames":2,"duration_ns":100000000,"dropped_events":0}}

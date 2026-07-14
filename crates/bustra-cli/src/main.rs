@@ -1,11 +1,20 @@
 mod args;
 mod display;
 
-use std::{collections::HashMap, process::ExitCode, time::SystemTime};
+use std::{
+    collections::HashMap,
+    process::ExitCode,
+    time::{Duration, Instant, SystemTime},
+};
 
 use anyhow::{Context, Result, bail};
-use args::{CaptureArgs, Cli, Command, SendArgs};
-use bustra_core::{Bus, CanFrame, Direction, FilterExpr, FilterSet, FrameKind};
+use args::{
+    CaptureArgs, Cli, Command, InspectArgs, PeriodicArgs, ReplayArgs, ReplayDirection, SendArgs,
+};
+use bustra_core::{
+    Bus, CanFrame, Direction, FileLogWriter, FilterExpr, FilterSet, FrameKind, LogReader,
+    LogRecord, PeriodicSchedule, SessionHeader,
+};
 use bustra_dbc::Database;
 use bustra_socketcan::{SocketCanBus, available_interfaces};
 use clap::Parser;
@@ -26,6 +35,9 @@ async fn run(cli: Cli) -> Result<()> {
         Command::Interfaces { json } => list_interfaces(json),
         Command::Capture(args) => capture(args).await,
         Command::Send(args) => send(args).await,
+        Command::Periodic(args) => periodic(args).await,
+        Command::Inspect(args) => inspect(args),
+        Command::Replay(args) => replay(args).await,
     }
 }
 
@@ -48,6 +60,24 @@ async fn capture(args: CaptureArgs) -> Result<()> {
     let filters = parse_filters(&args.filters)?;
     let database = args.dbc.as_ref().map(Database::load).transpose()?;
     let mut bus = SocketCanBus::open(&args.interface, args.fd)?;
+    let mut recorder = args
+        .output
+        .as_ref()
+        .map(|path| {
+            FileLogWriter::create(
+                path,
+                SessionHeader::new(
+                    now_ns(),
+                    env!("CARGO_PKG_VERSION"),
+                    vec![args.interface.clone()],
+                    args.dbc
+                        .iter()
+                        .map(|path| path.display().to_string())
+                        .collect(),
+                ),
+            )
+        })
+        .transpose()?;
     let mut received = 0_u64;
 
     loop {
@@ -59,6 +89,9 @@ async fn capture(args: CaptureArgs) -> Result<()> {
             result = bus.receive() => {
                 let frame = result?;
                 if filters.matches(&frame) {
+                    if let Some(recorder) = &mut recorder {
+                        recorder.write_frame(&frame)?;
+                    }
                     let (decoded, decode_error) = if let Some(database) = &database {
                         match database.decode(&frame) {
                             Ok(decoded) => (decoded, None),
@@ -87,6 +120,14 @@ async fn capture(args: CaptureArgs) -> Result<()> {
                 }
             }
         }
+    }
+    if let Some(recorder) = recorder {
+        let (_, summary) = recorder.finish(0)?;
+        eprintln!(
+            "recorded {} frames over {}",
+            summary.frames,
+            humantime::format_duration(Duration::from_nanos(summary.duration_ns))
+        );
     }
     Ok(())
 }
@@ -137,6 +178,153 @@ async fn send(args: SendArgs) -> Result<()> {
     } else {
         println!("sent {}", display::format_frame(&frame));
     }
+    Ok(())
+}
+
+async fn periodic(args: PeriodicArgs) -> Result<()> {
+    let id = args.id.parse().context("invalid --id")?;
+    let data = display::parse_data(&args.data)?;
+    let dlc = u8::try_from(data.len()).context("payload is too long")?;
+    let mut frame = CanFrame::new(
+        now_ns(),
+        None,
+        &args.interface,
+        Direction::Tx,
+        id,
+        FrameKind::Data,
+        args.fd,
+        args.brs,
+        false,
+        dlc,
+        data,
+    )?;
+    let bus = SocketCanBus::open(&args.interface, args.fd)?;
+    let mut schedule =
+        PeriodicSchedule::new(Instant::now(), args.initial_delay, args.period, args.count)
+            .context("period must be greater than zero")?;
+
+    while let Some(deadline) = schedule.next_deadline() {
+        let should_send = tokio::select! {
+            signal = tokio::signal::ctrl_c() => {
+                signal.context("failed to listen for Ctrl-C")?;
+                false
+            }
+            () = tokio::time::sleep_until(deadline.into()) => true,
+        };
+        if !should_send {
+            break;
+        }
+        frame.timestamp_ns = now_ns();
+        bus.send(&frame).await?;
+        schedule.mark_sent(Instant::now());
+    }
+    println!(
+        "sent {} frame(s), missed {} deadline(s)",
+        schedule.sent(),
+        schedule.missed_deadlines()
+    );
+    Ok(())
+}
+
+fn inspect(args: InspectArgs) -> Result<()> {
+    let filters = parse_filters(&args.filters)?;
+    let reader = LogReader::open(&args.path)?;
+    let mut matched = 0_u64;
+    for record in reader {
+        let record = record?;
+        match &record {
+            LogRecord::Header(header) => {
+                if args.json {
+                    println!("{}", serde_json::to_string(&record)?);
+                } else {
+                    println!(
+                        "Bustra log schema {} created={} channels={}",
+                        header.schema_version,
+                        header.created_timestamp_ns,
+                        header.channels.join(",")
+                    );
+                }
+            }
+            LogRecord::Frame(frame) if filters.matches(frame) => {
+                if args.json {
+                    println!("{}", serde_json::to_string(&record)?);
+                } else {
+                    println!("{}", display::format_frame(frame));
+                }
+                matched += 1;
+                if args.count.is_some_and(|limit| matched >= limit) {
+                    break;
+                }
+            }
+            LogRecord::Summary(summary) => {
+                if args.json {
+                    println!("{}", serde_json::to_string(&record)?);
+                } else {
+                    println!(
+                        "Summary: frames={} duration={} dropped={}",
+                        summary.frames,
+                        humantime::format_duration(Duration::from_nanos(summary.duration_ns)),
+                        summary.dropped_events
+                    );
+                }
+            }
+            LogRecord::Frame(_) => {}
+        }
+    }
+    Ok(())
+}
+
+async fn replay(args: ReplayArgs) -> Result<()> {
+    let filters = parse_filters(&args.filters)?;
+    let mut frames = Vec::new();
+    for record in LogReader::open(&args.path)? {
+        if let LogRecord::Frame(frame) = record?
+            && (args.direction == ReplayDirection::Any || frame.direction == Direction::Tx)
+            && filters.matches(&frame)
+        {
+            frames.push(frame);
+        }
+    }
+    if frames.is_empty() {
+        println!(
+            "No frames selected for replay. Capture logs contain Rx frames; use --direction any to replay them explicitly."
+        );
+        return Ok(());
+    }
+
+    let fd = args.fd || frames.iter().any(|frame| frame.is_fd);
+    let bus = SocketCanBus::open(&args.interface, fd)?;
+    let first_offset = frames[0].monotonic_offset_ns.unwrap_or(0);
+    let start = tokio::time::Instant::now();
+    let mut sent = 0_u64;
+    for mut frame in frames {
+        let offset = frame
+            .monotonic_offset_ns
+            .unwrap_or(first_offset)
+            .saturating_sub(first_offset);
+        let scaled = (offset as f64 / args.speed).round();
+        let scaled_ns = if scaled >= u64::MAX as f64 {
+            u64::MAX
+        } else {
+            scaled as u64
+        };
+        let should_send = tokio::select! {
+            signal = tokio::signal::ctrl_c() => {
+                signal.context("failed to listen for Ctrl-C")?;
+                false
+            }
+            () = tokio::time::sleep_until(start + Duration::from_nanos(scaled_ns)) => true,
+        };
+        if !should_send {
+            break;
+        }
+        frame.interface.clone_from(&args.interface);
+        frame.direction = Direction::Tx;
+        frame.timestamp_ns = now_ns();
+        bus.send(&frame).await?;
+        sent += 1;
+    }
+    println!("replayed {sent} frame(s) at {}x", args.speed);
     Ok(())
 }
 
