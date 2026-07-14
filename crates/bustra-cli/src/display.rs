@@ -1,5 +1,6 @@
 use anyhow::{Context, Result, bail};
 use bustra_core::{CanFrame, Direction};
+use bustra_dbc::DecodedMessage;
 
 pub fn format_frame(frame: &CanFrame) -> String {
     let direction = match frame.direction {
@@ -23,6 +24,26 @@ pub fn format_frame(frame: &CanFrame) -> String {
         "{} {} {} {} [{}]{}{} {}",
         frame.timestamp_ns, frame.interface, direction, frame.id, frame.dlc, fd, flags, data
     )
+}
+
+pub fn format_decoded(message: &DecodedMessage) -> String {
+    let signals = message
+        .signals
+        .iter()
+        .map(|signal| {
+            let value = signal
+                .choice
+                .as_ref()
+                .map_or_else(|| format!("{}", signal.value), Clone::clone);
+            if signal.unit.is_empty() {
+                format!("{}={value}", signal.name)
+            } else {
+                format!("{}={value} {}", signal.name, signal.unit)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    format!("{} {signals}", message.name)
 }
 
 pub fn parse_data(input: &str) -> Result<Vec<u8>> {

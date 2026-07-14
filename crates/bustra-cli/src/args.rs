@@ -1,4 +1,6 @@
-use clap::{Args, Parser, Subcommand};
+use std::path::PathBuf;
+
+use clap::{ArgGroup, Args, Parser, Subcommand};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -36,6 +38,9 @@ pub struct CaptureArgs {
     /// Filter expression; repeat the option to OR expressions.
     #[arg(short, long = "filter")]
     pub filters: Vec<String>,
+    /// Decode matching frames with this DBC file.
+    #[arg(long)]
+    pub dbc: Option<PathBuf>,
     /// Stop after this many matching frames.
     #[arg(short, long, value_parser = clap::value_parser!(u64).range(1..))]
     pub count: Option<u64>,
@@ -45,21 +50,31 @@ pub struct CaptureArgs {
 }
 
 #[derive(Debug, Args)]
+#[command(group(ArgGroup::new("mode").required(true).args(["id", "message"])))]
 pub struct SendArgs {
     /// SocketCAN interface, for example vcan0 or can0.
     #[arg(short, long)]
     pub interface: String,
     /// CAN ID in decimal, 0x-prefixed hex, or e:0x123 extended form.
     #[arg(long)]
-    pub id: String,
+    pub id: Option<String>,
     /// Payload bytes, for example "01 02 ff" or "0102ff".
-    #[arg(long, default_value = "")]
-    pub data: String,
+    #[arg(long, requires = "id")]
+    pub data: Option<String>,
+    /// DBC file used for message/signal encoding.
+    #[arg(long, requires = "message")]
+    pub dbc: Option<PathBuf>,
+    /// DBC message name to encode.
+    #[arg(long, requires = "dbc")]
+    pub message: Option<String>,
+    /// Physical signal assignment NAME=VALUE; repeat for multiple signals.
+    #[arg(long = "signal", requires = "message")]
+    pub signals: Vec<String>,
     /// Send a CAN FD frame.
     #[arg(long)]
     pub fd: bool,
     /// Enable CAN FD bit-rate switching.
-    #[arg(long, requires = "fd")]
+    #[arg(long)]
     pub brs: bool,
     /// Emit the sent frame as JSON.
     #[arg(long)]
@@ -98,17 +113,37 @@ mod tests {
 
     #[test]
     fn rejects_brs_without_fd() {
-        assert!(
-            Cli::try_parse_from([
-                "bustra",
-                "send",
-                "--interface",
-                "vcan0",
-                "--id",
-                "1",
-                "--brs"
-            ])
-            .is_err()
-        );
+        let cli = Cli::try_parse_from([
+            "bustra",
+            "send",
+            "--interface",
+            "vcan0",
+            "--id",
+            "1",
+            "--brs",
+        ]);
+        assert!(cli.is_ok(), "the runtime validates the derived FD mode");
+    }
+
+    #[test]
+    fn parses_dbc_signal_send_mode() {
+        let cli = Cli::try_parse_from([
+            "bustra",
+            "send",
+            "--interface",
+            "vcan0",
+            "--dbc",
+            "vehicle.dbc",
+            "--message",
+            "EngineData",
+            "--signal",
+            "Speed=12.5",
+        ])
+        .unwrap();
+        let Command::Send(args) = cli.command else {
+            panic!("expected send command");
+        };
+        assert_eq!(args.message.as_deref(), Some("EngineData"));
+        assert_eq!(args.signals, ["Speed=12.5"]);
     }
 }

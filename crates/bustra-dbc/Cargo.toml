@@ -10,7 +10,8 @@ repository.workspace = true
 [dependencies]
 bustra-core = { path = "../bustra-core" }
 can-dbc.workspace = true
+serde.workspace = true
+thiserror.workspace = true
 
 [lints]
 workspace = true
-

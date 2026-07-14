@@ -186,6 +186,8 @@ version = "0.1.0"
 dependencies = [
  "bustra-core",
  "can-dbc",
+ "serde",
+ "thiserror 2.0.18",
 ]
 
 [[package]]
