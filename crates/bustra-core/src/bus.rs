@@ -15,7 +15,7 @@ pub struct BusStatus {
 }
 
 #[async_trait]
-pub trait Bus: Send {
+pub trait Bus: Send + Sync {
     async fn receive(&mut self) -> Result<CanFrame, BusError>;
     async fn send(&self, frame: &CanFrame) -> Result<(), BusError>;
     fn status(&self) -> BusStatus;
