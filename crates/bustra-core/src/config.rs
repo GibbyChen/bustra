@@ -69,6 +69,12 @@ impl ProjectConfig {
             }
         }
         for periodic in &self.periodic {
+            if !names.contains(periodic.channel.as_str()) {
+                return Err(ConfigError::Validation(format!(
+                    "periodic frame `{}` references unknown channel `{}`",
+                    periodic.id, periodic.channel
+                )));
+            }
             if periodic.period_ms == 0 {
                 return Err(ConfigError::Validation(format!(
                     "periodic frame `{}` has a zero period",

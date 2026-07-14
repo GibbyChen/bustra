@@ -1,0 +1,25 @@
+version: 1
+
+channels:
+  - name: simulation
+    interface: vcan0
+    fd: false
+
+dbc:
+  - vehicle.dbc
+
+filters:
+  - id=0x100/0x700
+
+recording:
+  enabled: false
+  path: live-capture.jsonl
+  filtered_only: true
+
+periodic:
+  - channel: simulation
+    id: "0x100"
+    data: "01 D2 04 FB 00 00 00 00"
+    period_ms: 100
+    count: 10
+

@@ -4,6 +4,7 @@ mod tui_runtime;
 
 use std::{
     collections::HashMap,
+    path::PathBuf,
     process::ExitCode,
     time::{Duration, Instant, SystemTime},
 };
@@ -14,7 +15,7 @@ use args::{
 };
 use bustra_core::{
     Bus, CanFrame, Direction, FileLogWriter, FilterExpr, FilterSet, FrameKind, LogReader,
-    LogRecord, PeriodicSchedule, SessionHeader,
+    LogRecord, PeriodicSchedule, ProjectConfig, SessionHeader, load_project,
 };
 use bustra_dbc::Database;
 use bustra_socketcan::{SocketCanBus, available_interfaces};
@@ -59,11 +60,34 @@ fn list_interfaces(json: bool) -> Result<()> {
 }
 
 async fn capture(args: CaptureArgs) -> Result<()> {
-    let filters = parse_filters(&args.filters)?;
-    let database = args.dbc.as_ref().map(Database::load).transpose()?;
-    let mut bus = SocketCanBus::open(&args.interface, args.fd)?;
-    let mut recorder = args
-        .output
+    let project = load_cli_project(args.project.as_ref())?;
+    let (interface, project_fd) = resolve_channel(args.interface.clone(), &project, None)?;
+    let fd = args.fd || project_fd;
+    let filter_values = if args.filters.is_empty() {
+        project
+            .as_ref()
+            .map_or_else(Vec::new, |project| project.filters.clone())
+    } else {
+        args.filters.clone()
+    };
+    let filters = parse_filters(&filter_values)?;
+    let dbc_path = args.dbc.clone().or_else(|| {
+        project
+            .as_ref()
+            .and_then(|project| project.dbc.first().cloned())
+    });
+    let output = args.output.clone().or_else(|| {
+        project.as_ref().and_then(|project| {
+            project
+                .recording
+                .enabled
+                .then(|| project.recording.path.clone())
+                .flatten()
+        })
+    });
+    let database = dbc_path.as_ref().map(Database::load).transpose()?;
+    let mut bus = SocketCanBus::open(&interface, fd)?;
+    let mut recorder = output
         .as_ref()
         .map(|path| {
             FileLogWriter::create(
@@ -71,8 +95,8 @@ async fn capture(args: CaptureArgs) -> Result<()> {
                 SessionHeader::new(
                     now_ns(),
                     env!("CARGO_PKG_VERSION"),
-                    vec![args.interface.clone()],
-                    args.dbc
+                    vec![interface.clone()],
+                    dbc_path
                         .iter()
                         .map(|path| path.display().to_string())
                         .collect(),
@@ -135,6 +159,13 @@ async fn capture(args: CaptureArgs) -> Result<()> {
 }
 
 async fn send(args: SendArgs) -> Result<()> {
+    let project = load_cli_project(args.project.as_ref())?;
+    let (interface, project_fd) = resolve_channel(args.interface.clone(), &project, None)?;
+    let dbc_path = args.dbc.clone().or_else(|| {
+        project
+            .as_ref()
+            .and_then(|project| project.dbc.first().cloned())
+    });
     let (id, data, dbc_fd) = if let Some(id) = &args.id {
         (
             id.parse().context("invalid --id")?,
@@ -142,10 +173,9 @@ async fn send(args: SendArgs) -> Result<()> {
             false,
         )
     } else {
-        let path = args
-            .dbc
+        let path = dbc_path
             .as_ref()
-            .context("--dbc is required for DBC signal sending")?;
+            .context("--dbc or a project DBC is required for DBC signal sending")?;
         let message = args
             .message
             .as_deref()
@@ -155,7 +185,7 @@ async fn send(args: SendArgs) -> Result<()> {
         let encoded = database.encode(message, &values)?;
         (encoded.id, encoded.data, encoded.is_fd)
     };
-    let is_fd = args.fd || dbc_fd;
+    let is_fd = args.fd || project_fd || dbc_fd;
     if args.brs && !is_fd {
         bail!("--brs requires --fd or a CAN FD DBC message");
     }
@@ -163,7 +193,7 @@ async fn send(args: SendArgs) -> Result<()> {
     let frame = CanFrame::new(
         now_ns(),
         None,
-        &args.interface,
+        &interface,
         Direction::Tx,
         id,
         FrameKind::Data,
@@ -173,7 +203,7 @@ async fn send(args: SendArgs) -> Result<()> {
         dlc,
         data,
     )?;
-    let bus = SocketCanBus::open(&args.interface, is_fd)?;
+    let bus = SocketCanBus::open(&interface, is_fd)?;
     bus.send(&frame).await?;
     if args.json {
         println!("{}", serde_json::to_string(&frame)?);
@@ -184,26 +214,55 @@ async fn send(args: SendArgs) -> Result<()> {
 }
 
 async fn periodic(args: PeriodicArgs) -> Result<()> {
-    let id = args.id.parse().context("invalid --id")?;
-    let data = display::parse_data(&args.data)?;
+    let project = load_cli_project(args.project.as_ref())?;
+    let configured = project
+        .as_ref()
+        .and_then(|project| project.periodic.first())
+        .cloned();
+    let preferred_channel = configured.as_ref().map(|frame| frame.channel.as_str());
+    let (interface, project_fd) =
+        resolve_channel(args.interface.clone(), &project, preferred_channel)?;
+    let id_text = args
+        .id
+        .as_deref()
+        .or_else(|| configured.as_ref().map(|frame| frame.id.as_str()))
+        .context("--id is required when the project has no periodic frame")?;
+    let data_text = args
+        .data
+        .as_deref()
+        .or_else(|| configured.as_ref().map(|frame| frame.data.as_str()))
+        .unwrap_or_default();
+    let period = args
+        .period
+        .or_else(|| {
+            configured
+                .as_ref()
+                .map(|frame| Duration::from_millis(frame.period_ms))
+        })
+        .context("--period is required when the project has no periodic frame")?;
+    let count = args
+        .count
+        .or_else(|| configured.as_ref().and_then(|frame| frame.count));
+    let fd = args.fd || project_fd;
+    let id = id_text.parse().context("invalid --id")?;
+    let data = display::parse_data(data_text)?;
     let dlc = u8::try_from(data.len()).context("payload is too long")?;
     let mut frame = CanFrame::new(
         now_ns(),
         None,
-        &args.interface,
+        &interface,
         Direction::Tx,
         id,
         FrameKind::Data,
-        args.fd,
+        fd,
         args.brs,
         false,
         dlc,
         data,
     )?;
-    let bus = SocketCanBus::open(&args.interface, args.fd)?;
-    let mut schedule =
-        PeriodicSchedule::new(Instant::now(), args.initial_delay, args.period, args.count)
-            .context("period must be greater than zero")?;
+    let bus = SocketCanBus::open(&interface, fd)?;
+    let mut schedule = PeriodicSchedule::new(Instant::now(), args.initial_delay, period, count)
+        .context("period must be greater than zero")?;
 
     while let Some(deadline) = schedule.next_deadline() {
         let should_send = tokio::select! {
@@ -347,6 +406,32 @@ fn parse_signal_assignments(values: &[String]) -> Result<HashMap<String, f64>> {
             Ok((name.trim().to_owned(), value))
         })
         .collect()
+}
+
+fn load_cli_project(path: Option<&PathBuf>) -> Result<Option<ProjectConfig>> {
+    let project = path.map(load_project).transpose()?;
+    if let Some(project) = &project {
+        for warning in project.warnings() {
+            eprintln!("warning: {warning}");
+        }
+    }
+    Ok(project)
+}
+
+fn resolve_channel(
+    explicit_interface: Option<String>,
+    project: &Option<ProjectConfig>,
+    preferred_name: Option<&str>,
+) -> Result<(String, bool)> {
+    let channel = project.as_ref().and_then(|project| {
+        preferred_name
+            .and_then(|name| project.channels.iter().find(|channel| channel.name == name))
+            .or_else(|| project.channels.first())
+    });
+    let interface = explicit_interface
+        .or_else(|| channel.map(|channel| channel.interface.clone()))
+        .context("--interface is required when the project has no matching channel")?;
+    Ok((interface, channel.is_some_and(|channel| channel.fd)))
 }
 
 fn parse_filters(values: &[String]) -> Result<FilterSet> {

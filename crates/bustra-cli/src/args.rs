@@ -37,9 +37,12 @@ pub enum Command {
 
 #[derive(Debug, Args)]
 pub struct CaptureArgs {
+    /// YAML project file providing defaults.
+    #[arg(short, long)]
+    pub project: Option<PathBuf>,
     /// SocketCAN interface, for example vcan0 or can0.
     #[arg(short, long)]
-    pub interface: String,
+    pub interface: Option<String>,
     /// Open the interface in CAN FD mode.
     #[arg(long)]
     pub fd: bool,
@@ -63,9 +66,12 @@ pub struct CaptureArgs {
 #[derive(Debug, Args)]
 #[command(group(ArgGroup::new("mode").required(true).args(["id", "message"])))]
 pub struct SendArgs {
+    /// YAML project file providing channel and DBC defaults.
+    #[arg(short, long)]
+    pub project: Option<PathBuf>,
     /// SocketCAN interface, for example vcan0 or can0.
     #[arg(short, long)]
-    pub interface: String,
+    pub interface: Option<String>,
     /// CAN ID in decimal, 0x-prefixed hex, or e:0x123 extended form.
     #[arg(long)]
     pub id: Option<String>,
@@ -76,7 +82,7 @@ pub struct SendArgs {
     #[arg(long, requires = "message")]
     pub dbc: Option<PathBuf>,
     /// DBC message name to encode.
-    #[arg(long, requires = "dbc")]
+    #[arg(long)]
     pub message: Option<String>,
     /// Physical signal assignment NAME=VALUE; repeat for multiple signals.
     #[arg(long = "signal", requires = "message")]
@@ -93,19 +99,23 @@ pub struct SendArgs {
 }
 
 #[derive(Debug, Args)]
+#[command(group(ArgGroup::new("source").required(true).args(["project", "id"])))]
 pub struct PeriodicArgs {
+    /// YAML project file containing a periodic frame definition.
+    #[arg(short, long)]
+    pub project: Option<PathBuf>,
     /// SocketCAN interface, for example vcan0 or can0.
     #[arg(short, long)]
-    pub interface: String,
+    pub interface: Option<String>,
     /// CAN ID in decimal, 0x-prefixed hex, or e:0x123 extended form.
     #[arg(long)]
-    pub id: String,
+    pub id: Option<String>,
     /// Payload bytes, for example "01 02 ff" or "0102ff".
-    #[arg(long, default_value = "")]
-    pub data: String,
+    #[arg(long, requires = "id")]
+    pub data: Option<String>,
     /// Time between sends, for example 100ms or 1s.
-    #[arg(long, value_parser = parse_duration)]
-    pub period: Duration,
+    #[arg(long, value_parser = parse_duration, requires = "id")]
+    pub period: Option<Duration>,
     /// Delay before the first send.
     #[arg(long, default_value = "0s", value_parser = parse_duration)]
     pub initial_delay: Duration,
@@ -278,7 +288,7 @@ mod tests {
         let Command::Periodic(args) = periodic.command else {
             panic!("expected periodic command");
         };
-        assert_eq!(args.period, Duration::from_millis(100));
+        assert_eq!(args.period, Some(Duration::from_millis(100)));
         assert_eq!(args.count, Some(3));
 
         assert!(
