@@ -1,0 +1,24 @@
+[package]
+name = "bustra-cli"
+description = "CLI and TUI entry point for Bustra"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "bustra"
+path = "src/main.rs"
+
+[dependencies]
+bustra-core = { path = "../bustra-core" }
+bustra-dbc = { path = "../bustra-dbc" }
+bustra-socketcan = { path = "../bustra-socketcan" }
+bustra-tui = { path = "../bustra-tui" }
+clap.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true
+

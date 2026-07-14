@@ -1,0 +1,16 @@
+[package]
+name = "bustra-dbc"
+description = "DBC encoding and decoding for Bustra"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+bustra-core = { path = "../bustra-core" }
+can-dbc.workspace = true
+
+[lints]
+workspace = true
+
