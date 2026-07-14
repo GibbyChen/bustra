@@ -10,8 +10,9 @@ repository.workspace = true
 [dependencies]
 bustra-core = { path = "../bustra-core" }
 crossterm.workspace = true
+futures-util.workspace = true
 ratatui.workspace = true
+tokio.workspace = true
 
 [lints]
 workspace = true
-

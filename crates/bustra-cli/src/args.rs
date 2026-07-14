@@ -31,6 +31,8 @@ pub enum Command {
     Inspect(InspectArgs),
     /// Replay frames from a Bustra JSONL log.
     Replay(ReplayArgs),
+    /// Open the interactive terminal UI.
+    Tui(TuiArgs),
 }
 
 #[derive(Debug, Args)]
@@ -152,6 +154,25 @@ pub struct ReplayArgs {
     /// Force opening the target in CAN FD mode.
     #[arg(long)]
     pub fd: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct TuiArgs {
+    /// YAML project file providing channel, DBC and recording defaults.
+    #[arg(short, long)]
+    pub project: Option<PathBuf>,
+    /// SocketCAN interface; overrides the first project channel.
+    #[arg(short, long)]
+    pub interface: Option<String>,
+    /// Open the interface in CAN FD mode.
+    #[arg(long)]
+    pub fd: bool,
+    /// DBC file; overrides the first project DBC.
+    #[arg(long)]
+    pub dbc: Option<PathBuf>,
+    /// Record the session to a Bustra JSONL log.
+    #[arg(short, long)]
+    pub output: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]

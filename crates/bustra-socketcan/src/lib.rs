@@ -11,7 +11,8 @@ use async_trait::async_trait;
 use bustra_core::{Bus, BusError, BusStatus, CanFrame, CanId, Direction, FrameKind};
 use serde::Serialize;
 use socketcan::{
-    CanAnyFrame, CanFdFrame, CanFrame as SocketFrame, EmbeddedFrame, ExtendedId, Id, StandardId,
+    CanAnyFrame, CanFdFrame, CanFrame as SocketFrame, EmbeddedFrame, ExtendedId, Id, SocketOptions,
+    StandardId,
     id::FdFlags,
     tokio::{CanFdSocket, CanSocket},
 };
@@ -31,6 +32,15 @@ pub struct SocketCanBus {
 
 impl SocketCanBus {
     pub fn open(interface: impl Into<String>, fd: bool) -> Result<Self, BusError> {
+        Self::open_with_loopback(interface, fd, true)
+    }
+
+    /// Opens a channel and controls whether locally sent frames are looped back to other sockets.
+    pub fn open_with_loopback(
+        interface: impl Into<String>,
+        fd: bool,
+        local_loopback: bool,
+    ) -> Result<Self, BusError> {
         let interface = interface.into();
         let result = if fd {
             CanFdSocket::open(&interface).map(SocketKind::Fd)
@@ -40,6 +50,14 @@ impl SocketCanBus {
         let socket = result.map_err(|error| BusError::Unavailable {
             interface: interface.clone(),
             reason: open_error_hint(&interface, &error),
+        })?;
+        let loopback_result = match &socket {
+            SocketKind::Classic(socket) => socket.set_loopback(local_loopback),
+            SocketKind::Fd(socket) => socket.set_loopback(local_loopback),
+        };
+        loopback_result.map_err(|source| BusError::Io {
+            interface: interface.clone(),
+            source,
         })?;
         Ok(Self {
             interface,

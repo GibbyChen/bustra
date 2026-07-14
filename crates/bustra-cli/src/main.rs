@@ -1,5 +1,6 @@
 mod args;
 mod display;
+mod tui_runtime;
 
 use std::{
     collections::HashMap,
@@ -38,6 +39,7 @@ async fn run(cli: Cli) -> Result<()> {
         Command::Periodic(args) => periodic(args).await,
         Command::Inspect(args) => inspect(args),
         Command::Replay(args) => replay(args).await,
+        Command::Tui(args) => tui_runtime::run(args).await,
     }
 }
 

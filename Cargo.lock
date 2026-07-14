@@ -209,7 +209,9 @@ version = "0.1.0"
 dependencies = [
  "bustra-core",
  "crossterm",
+ "futures-util",
  "ratatui",
+ "tokio",
 ]
 
 [[package]]
