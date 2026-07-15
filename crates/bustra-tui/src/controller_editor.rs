@@ -11,6 +11,8 @@ use ratatui::{
     widgets::{Block, Borders, Clear, Paragraph, Row, Table, TableState, Wrap},
 };
 
+use crate::selected_row_style;
+
 const FIELDS: [ControllerField; 18] = [
     ControllerField::LinkUp,
     ControllerField::Bitrate,
@@ -264,7 +266,7 @@ impl ControllerEditor {
             Row::new(["Group", "Property", "Current", "Draft", "Support"])
                 .style(Style::default().add_modifier(Modifier::BOLD)),
         )
-        .row_highlight_style(Style::default().bg(Color::DarkGray).fg(Color::White))
+        .row_highlight_style(selected_row_style())
         .highlight_symbol("> ")
         .block(Block::default().borders(Borders::ALL).title(" Properties "));
         let mut state = TableState::default().with_selected(Some(self.selected));

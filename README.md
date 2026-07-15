@@ -149,12 +149,16 @@ bustra tui --project examples/project.yaml --history-samples 10000 --plot-window
 - `Tab`/`Shift-Tab`：切换视图。
 - `/`：编辑 Trace 搜索；`Enter` 完成。
 - `Space`：暂停/恢复 Trace 呈现，后台统计和记录不会暂停。
+- Messages、Signals 页使用 `Up`/`Down` 选择并高亮当前行。
 - Plots 页 `Up`/`Down` 选信号，`+`/`-` 调整时间窗，`a` 切换 autoscale/包含零点。
 - `i`/`d`：在 Send 页编辑 ID/数据。
 - `f`/`b`：在 Send 页切换 CAN FD/BRS；`s` 发送。
 - Controller 页 `Up`/`Down` 选择属性，`Enter`/`e` 编辑，`Space` 切换布尔值，`a` 预览并
   确认 Apply，`r` 刷新，`x` 丢弃草稿。
 - `?`：帮助，仅显示 Global 和当前视图指令；`q` 或 `Ctrl-C`：退出。
+
+Messages、Signals、Plots 和 Controller 使用统一的当前行高亮；Trace 搜索和 Send 的 ID/Data
+字段仅在编辑期间高亮。Status 没有可编辑内容，因此不显示焦点。
 
 Send 和 Status 页面会显示实际目标接口、驱动、链路/控制器状态、socket 模式、FD 能力、
 FD controller mode 及 local echo 状态。Send 页按 `f` 切换到 FD 前会检查设备能力、实际

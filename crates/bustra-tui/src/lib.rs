@@ -17,7 +17,8 @@ use ratatui::{
     symbols,
     text::{Line, Span},
     widgets::{
-        Axis, Block, Borders, Chart, Clear, Dataset, GraphType, Paragraph, Row, Table, Tabs, Wrap,
+        Axis, Block, Borders, Chart, Clear, Dataset, GraphType, Paragraph, Row, Table, TableState,
+        Tabs, Wrap,
     },
 };
 use tokio::sync::mpsc;
@@ -25,6 +26,11 @@ use tokio::sync::mpsc;
 use controller_editor::{ControllerAction, ControllerEditor, ControllerKeyResult};
 
 const TRACE_CAPACITY: usize = 2_000;
+const TRACE_TAB: usize = 0;
+const MESSAGES_TAB: usize = 1;
+const SIGNALS_TAB: usize = 2;
+const PLOTS_TAB: usize = 3;
+const SEND_TAB: usize = 4;
 const CONTROLLER_TAB: usize = 5;
 const TABS: [&str; 7] = [
     "Trace",
@@ -39,11 +45,12 @@ const TABS: [&str; 7] = [
 fn help_text(tab: usize) -> String {
     let view = TABS.get(tab).copied().unwrap_or("Unknown");
     let commands = match tab {
-        0 => "  /            Edit search\n  Space        Pause/resume Trace presentation",
-        3 => {
+        TRACE_TAB => "  /            Edit search\n  Space        Pause/resume Trace presentation",
+        MESSAGES_TAB | SIGNALS_TAB => "  Up / Down    Select row",
+        PLOTS_TAB => {
             "  Up / Down    Select signal\n  + / -        Change time window\n  a            Toggle autoscale/include-zero"
         }
-        4 => {
+        SEND_TAB => {
             "  i / d        Edit CAN ID / data\n  f / b        Toggle CAN FD / BRS\n  s            Send frame"
         }
         CONTROLLER_TAB => {
@@ -54,6 +61,22 @@ fn help_text(tab: usize) -> String {
     format!(
         "Global\n  q / Ctrl-C  Quit\n  Tab          Next view\n  Shift-Tab    Previous view\n  ?            Toggle help\n  Esc          Close help\n\n{view} view\n{commands}"
     )
+}
+
+pub(crate) fn selected_row_style() -> Style {
+    Style::default().fg(Color::White).bg(Color::DarkGray)
+}
+
+fn editing_style() -> Style {
+    selected_row_style().add_modifier(Modifier::BOLD)
+}
+
+fn table_selection(index: usize, length: usize) -> Option<usize> {
+    if length == 0 {
+        None
+    } else {
+        Some(index.min(length - 1))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -178,6 +201,7 @@ struct App {
     latest_decoded: Vec<(CanId, DecodedMessageView)>,
     signal_series: Vec<SignalSeries>,
     selected_message: usize,
+    selected_signal_row: usize,
     selected_signal: usize,
     plot_config: PlotConfig,
     editor: Option<Editor>,
@@ -214,6 +238,7 @@ impl App {
             latest_decoded: Vec::new(),
             signal_series: Vec::new(),
             selected_message: 0,
+            selected_signal_row: 0,
             selected_signal: 0,
             plot_config,
             editor: None,
@@ -294,6 +319,9 @@ impl App {
                 self.latest_decoded.push((frame.id, message.clone()));
                 self.latest_decoded.sort_by_key(|(id, _)| *id);
             }
+            self.selected_signal_row = self
+                .selected_signal_row
+                .min(self.signal_row_count().saturating_sub(1));
         }
         if self.trace.len() == TRACE_CAPACITY {
             self.trace.pop_front();
@@ -336,6 +364,13 @@ impl App {
         self.selected_signal = self
             .selected_signal
             .min(self.signal_series.len().saturating_sub(1));
+    }
+
+    fn signal_row_count(&self) -> usize {
+        self.latest_decoded
+            .iter()
+            .map(|(_, message)| message.signals.len())
+            .sum()
     }
 
     fn handle_key(&mut self, key: KeyEvent) -> Option<UserCommand> {
@@ -383,40 +418,57 @@ impl App {
                 }
                 None
             }
-            KeyCode::Char('/') => {
+            KeyCode::Char('/') if self.tab == TRACE_TAB => {
                 self.editor = Some(Editor::Search);
                 None
             }
             KeyCode::Up => {
-                if self.tab == 3 {
-                    self.selected_signal = self.selected_signal.saturating_sub(1);
-                } else {
-                    self.selected_message = self.selected_message.saturating_sub(1);
+                match self.tab {
+                    MESSAGES_TAB => {
+                        self.selected_message = self.selected_message.saturating_sub(1);
+                    }
+                    SIGNALS_TAB => {
+                        self.selected_signal_row = self.selected_signal_row.saturating_sub(1);
+                    }
+                    PLOTS_TAB => {
+                        self.selected_signal = self.selected_signal.saturating_sub(1);
+                    }
+                    _ => {}
                 }
                 None
             }
             KeyCode::Down => {
-                if self.tab == 3 {
-                    self.selected_signal = self
-                        .selected_signal
-                        .saturating_add(1)
-                        .min(self.signal_series.len().saturating_sub(1));
-                } else {
-                    self.selected_message = self
-                        .selected_message
-                        .saturating_add(1)
-                        .min(self.latest_decoded.len().saturating_sub(1));
+                match self.tab {
+                    MESSAGES_TAB => {
+                        self.selected_message = self
+                            .selected_message
+                            .saturating_add(1)
+                            .min(self.statistics.snapshot().len().saturating_sub(1));
+                    }
+                    SIGNALS_TAB => {
+                        self.selected_signal_row = self
+                            .selected_signal_row
+                            .saturating_add(1)
+                            .min(self.signal_row_count().saturating_sub(1));
+                    }
+                    PLOTS_TAB => {
+                        self.selected_signal = self
+                            .selected_signal
+                            .saturating_add(1)
+                            .min(self.signal_series.len().saturating_sub(1));
+                    }
+                    _ => {}
                 }
                 None
             }
-            KeyCode::Char('+') | KeyCode::Char('=') if self.tab == 3 => {
+            KeyCode::Char('+') | KeyCode::Char('=') if self.tab == PLOTS_TAB => {
                 self.plot_config.window = self
                     .plot_config
                     .window
                     .saturating_add(Duration::from_secs(1));
                 None
             }
-            KeyCode::Char('-') if self.tab == 3 => {
+            KeyCode::Char('-') if self.tab == PLOTS_TAB => {
                 self.plot_config.window = self
                     .plot_config
                     .window
@@ -424,19 +476,19 @@ impl App {
                     .max(Duration::from_secs(1));
                 None
             }
-            KeyCode::Char('a') if self.tab == 3 => {
+            KeyCode::Char('a') if self.tab == PLOTS_TAB => {
                 self.plot_config.autoscale = !self.plot_config.autoscale;
                 None
             }
-            KeyCode::Char('i') if self.tab == 4 => {
+            KeyCode::Char('i') if self.tab == SEND_TAB => {
                 self.editor = Some(Editor::SendId);
                 None
             }
-            KeyCode::Char('d') if self.tab == 4 => {
+            KeyCode::Char('d') if self.tab == SEND_TAB => {
                 self.editor = Some(Editor::SendData);
                 None
             }
-            KeyCode::Char('f') if self.tab == 4 => {
+            KeyCode::Char('f') if self.tab == SEND_TAB => {
                 if self.send_fd {
                     self.send_fd = false;
                     self.send_brs = false;
@@ -450,11 +502,11 @@ impl App {
                 }
                 None
             }
-            KeyCode::Char('b') if self.tab == 4 && self.send_fd => {
+            KeyCode::Char('b') if self.tab == SEND_TAB && self.send_fd => {
                 self.send_brs = !self.send_brs;
                 None
             }
-            KeyCode::Char('s') if self.tab == 4 => Some(UserCommand::Send(SendRequest {
+            KeyCode::Char('s') if self.tab == SEND_TAB => Some(UserCommand::Send(SendRequest {
                 id: self.send_id.clone(),
                 data: self.send_data.clone(),
                 is_fd: self.send_fd,
@@ -521,11 +573,11 @@ impl App {
         );
 
         match self.tab {
-            0 => self.render_trace(frame, layout[1]),
-            1 => self.render_messages(frame, layout[1]),
-            2 => self.render_signals(frame, layout[1]),
-            3 => self.render_plots(frame, layout[1]),
-            4 => self.render_send(frame, layout[1]),
+            TRACE_TAB => self.render_trace(frame, layout[1]),
+            MESSAGES_TAB => self.render_messages(frame, layout[1]),
+            SIGNALS_TAB => self.render_signals(frame, layout[1]),
+            PLOTS_TAB => self.render_plots(frame, layout[1]),
+            SEND_TAB => self.render_send(frame, layout[1]),
             CONTROLLER_TAB => self.controller_editor.render(frame, layout[1]),
             _ => self.render_status(frame, layout[1]),
         }
@@ -609,13 +661,30 @@ impl App {
         .block(
             Block::default()
                 .borders(Borders::ALL)
-                .title(format!(" Trace search={} ", self.search)),
+                .title(Line::from(vec![
+                    Span::raw(" Trace search="),
+                    Span::styled(
+                        if self.search.is_empty() {
+                            "<empty>"
+                        } else {
+                            &self.search
+                        },
+                        if self.editor == Some(Editor::Search) {
+                            editing_style()
+                        } else {
+                            Style::default()
+                        },
+                    ),
+                    Span::raw(" "),
+                ])),
         );
         frame.render_widget(table, area);
     }
 
     fn render_messages(&self, frame: &mut Frame<'_>, area: Rect) {
-        let rows = self.statistics.snapshot().into_iter().map(|(key, stats)| {
+        let snapshot = self.statistics.snapshot();
+        let row_count = snapshot.len();
+        let rows = snapshot.into_iter().map(|(key, stats)| {
             Row::new(vec![
                 key.interface,
                 direction_text(key.direction).to_owned(),
@@ -663,22 +732,31 @@ impl App {
             "Changed",
             "Last data",
         ]))
+        .row_highlight_style(selected_row_style())
+        .highlight_symbol("> ")
         .block(Block::default().borders(Borders::ALL).title(" Messages "));
-        frame.render_widget(table, area);
+        let mut state =
+            TableState::default().with_selected(table_selection(self.selected_message, row_count));
+        frame.render_stateful_widget(table, area, &mut state);
     }
 
     fn render_signals(&self, frame: &mut Frame<'_>, area: Rect) {
-        let items = self.latest_decoded.iter().flat_map(|(id, message)| {
-            message.signals.iter().map(move |signal| {
-                Row::new(vec![
-                    id.to_string(),
-                    message.name.clone(),
-                    signal.name.clone(),
-                    signal.value.clone(),
-                    signal.unit.clone(),
-                ])
+        let items = self
+            .latest_decoded
+            .iter()
+            .flat_map(|(id, message)| {
+                message.signals.iter().map(move |signal| {
+                    Row::new(vec![
+                        id.to_string(),
+                        message.name.clone(),
+                        signal.name.clone(),
+                        signal.value.clone(),
+                        signal.unit.clone(),
+                    ])
+                })
             })
-        });
+            .collect::<Vec<_>>();
+        let row_count = items.len();
         let table = Table::new(
             items,
             [
@@ -690,8 +768,12 @@ impl App {
             ],
         )
         .header(Row::new(["ID", "Message", "Signal", "Value", "Unit"]))
+        .row_highlight_style(selected_row_style())
+        .highlight_symbol("> ")
         .block(Block::default().borders(Borders::ALL).title(" Signals "));
-        frame.render_widget(table, area);
+        let mut state = TableState::default()
+            .with_selected(table_selection(self.selected_signal_row, row_count));
+        frame.render_stateful_widget(table, area, &mut state);
     }
 
     fn render_plots(&self, frame: &mut Frame<'_>, area: Rect) {
@@ -710,42 +792,31 @@ impl App {
             .direction(LayoutDirection::Horizontal)
             .constraints([Constraint::Length(38), Constraint::Min(30)])
             .split(area);
-        let rows = self
-            .signal_series
-            .iter()
-            .enumerate()
-            .map(|(index, series)| {
-                let style = if index == self.selected_signal {
-                    Style::default()
-                        .fg(Color::Cyan)
-                        .add_modifier(Modifier::BOLD)
-                } else {
-                    Style::default()
-                };
-                Row::new(vec![
-                    series.id.to_string(),
-                    series.label(),
-                    series
-                        .latest()
-                        .map_or_else(|| "-".to_owned(), |value| format!("{value:.3}")),
-                    series.unit.clone(),
-                ])
-                .style(style)
-            });
-        frame.render_widget(
-            Table::new(
-                rows,
-                [
-                    Constraint::Length(9),
-                    Constraint::Min(14),
-                    Constraint::Length(10),
-                    Constraint::Length(7),
-                ],
-            )
-            .header(Row::new(["ID", "Signal", "Latest", "Unit"]))
-            .block(Block::default().borders(Borders::ALL).title(" Signals ")),
-            areas[0],
-        );
+        let rows = self.signal_series.iter().map(|series| {
+            Row::new(vec![
+                series.id.to_string(),
+                series.label(),
+                series
+                    .latest()
+                    .map_or_else(|| "-".to_owned(), |value| format!("{value:.3}")),
+                series.unit.clone(),
+            ])
+        });
+        let table = Table::new(
+            rows,
+            [
+                Constraint::Length(9),
+                Constraint::Min(14),
+                Constraint::Length(10),
+                Constraint::Length(7),
+            ],
+        )
+        .header(Row::new(["ID", "Signal", "Latest", "Unit"]))
+        .row_highlight_style(selected_row_style())
+        .highlight_symbol("> ")
+        .block(Block::default().borders(Borders::ALL).title(" Signals "));
+        let mut state = TableState::default().with_selected(Some(self.selected_signal));
+        frame.render_stateful_widget(table, areas[0], &mut state);
 
         let series = &self.signal_series[self.selected_signal];
         let Some((latest_timestamp, _)) = series.samples.back() else {
@@ -850,7 +921,12 @@ impl App {
                 Span::styled("ID:   ", Style::default().add_modifier(Modifier::BOLD)),
                 Span::raw(&self.send_id),
                 Span::raw("    (i to edit)"),
-            ]),
+            ])
+            .style(if self.editor == Some(Editor::SendId) {
+                editing_style()
+            } else {
+                Style::default()
+            }),
             Line::from(vec![
                 Span::styled("Data: ", Style::default().add_modifier(Modifier::BOLD)),
                 Span::raw(if self.send_data.is_empty() {
@@ -859,7 +935,12 @@ impl App {
                     &self.send_data
                 }),
                 Span::raw("    (d to edit)"),
-            ]),
+            ])
+            .style(if self.editor == Some(Editor::SendData) {
+                editing_style()
+            } else {
+                Style::default()
+            }),
             Line::from(format!(
                 "Mode: {}{}    (f toggles FD, b toggles BRS)",
                 if self.send_fd {
@@ -1166,15 +1247,52 @@ mod tests {
     use super::*;
 
     fn test_frame(timestamp: i64) -> CanFrame {
+        test_frame_with_id(timestamp, 0x123)
+    }
+
+    fn test_frame_with_id(timestamp: i64, id: u16) -> CanFrame {
         CanFrame::data(
             timestamp,
             "vcan0",
             Direction::Rx,
-            CanId::Standard(0x123),
+            CanId::Standard(id),
             vec![1, 2],
             false,
         )
         .unwrap()
+    }
+
+    fn test_message(name: &str, signals: &[(&str, f64)]) -> DecodedMessageView {
+        DecodedMessageView {
+            name: name.to_owned(),
+            signals: signals
+                .iter()
+                .map(|(name, value)| DecodedSignalView {
+                    name: (*name).to_owned(),
+                    value: value.to_string(),
+                    numeric_value: *value,
+                    unit: "unit".to_owned(),
+                })
+                .collect(),
+        }
+    }
+
+    fn rendered(app: &App) -> (String, usize) {
+        let backend = TestBackend::new(100, 30);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|frame| app.render(frame)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let text = buffer
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+        let highlighted = buffer
+            .content
+            .iter()
+            .filter(|cell| cell.bg == Color::DarkGray)
+            .count();
+        (text, highlighted)
     }
 
     fn key(code: KeyCode) -> KeyEvent {
@@ -1247,7 +1365,122 @@ mod tests {
         assert!(!help_text(0).contains("Send frame"));
         assert!(help_text(4).contains("Send frame"));
         assert!(!help_text(4).contains("Edit search"));
-        assert!(help_text(1).contains("No view-specific commands"));
+        assert!(help_text(MESSAGES_TAB).contains("Select row"));
+        assert!(help_text(SIGNALS_TAB).contains("Select row"));
+        assert!(help_text(6).contains("No view-specific commands"));
+    }
+
+    #[test]
+    fn table_navigation_keeps_page_selections_independent_and_bounded() {
+        let mut empty = App::default();
+        for tab in [MESSAGES_TAB, SIGNALS_TAB, PLOTS_TAB] {
+            empty.tab = tab;
+            empty.handle_key(key(KeyCode::Down));
+        }
+        assert_eq!(empty.selected_message, 0);
+        assert_eq!(empty.selected_signal_row, 0);
+        assert_eq!(empty.selected_signal, 0);
+
+        let mut app = App::default();
+        app.push_frame(
+            test_frame_with_id(1, 0x123),
+            Some(test_message("First", &[("One", 1.0), ("Two", 2.0)])),
+        );
+        app.push_frame(
+            test_frame_with_id(2, 0x124),
+            Some(test_message("Second", &[("Three", 3.0)])),
+        );
+
+        app.tab = MESSAGES_TAB;
+        app.handle_key(key(KeyCode::Down));
+        app.handle_key(key(KeyCode::Down));
+        assert_eq!(app.selected_message, 1);
+        assert_eq!(app.selected_signal_row, 0);
+        assert_eq!(app.selected_signal, 0);
+
+        app.tab = SIGNALS_TAB;
+        app.handle_key(key(KeyCode::Down));
+        app.handle_key(key(KeyCode::Down));
+        app.handle_key(key(KeyCode::Down));
+        assert_eq!(app.selected_message, 1);
+        assert_eq!(app.selected_signal_row, 2);
+        assert_eq!(app.selected_signal, 0);
+
+        app.tab = PLOTS_TAB;
+        app.handle_key(key(KeyCode::Down));
+        app.handle_key(key(KeyCode::Down));
+        app.handle_key(key(KeyCode::Down));
+        assert_eq!(app.selected_message, 1);
+        assert_eq!(app.selected_signal_row, 2);
+        assert_eq!(app.selected_signal, 2);
+
+        app.tab = 6;
+        app.handle_key(key(KeyCode::Up));
+        assert_eq!(app.selected_message, 1);
+        assert_eq!(app.selected_signal_row, 2);
+        assert_eq!(app.selected_signal, 2);
+    }
+
+    #[test]
+    fn tables_use_controller_style_for_the_selected_row() {
+        let mut app = App::default();
+        app.push_frame(
+            test_frame_with_id(1, 0x123),
+            Some(test_message("First", &[("One", 1.0), ("Two", 2.0)])),
+        );
+        app.push_frame(
+            test_frame_with_id(2, 0x124),
+            Some(test_message("Second", &[("Three", 3.0)])),
+        );
+
+        for tab in [MESSAGES_TAB, SIGNALS_TAB, PLOTS_TAB] {
+            app.tab = tab;
+            app.handle_key(key(KeyCode::Down));
+            let (text, highlighted) = rendered(&app);
+            assert!(text.contains('>'), "tab {tab} has no selection marker");
+            assert!(highlighted > 0, "tab {tab} has no highlighted cells");
+        }
+    }
+
+    #[test]
+    fn signal_row_selection_clamps_when_decoded_rows_shrink() {
+        let mut app = App::default();
+        app.push_frame(
+            test_frame(1),
+            Some(test_message("Engine", &[("One", 1.0), ("Two", 2.0)])),
+        );
+        app.tab = SIGNALS_TAB;
+        app.handle_key(key(KeyCode::Down));
+        assert_eq!(app.selected_signal_row, 1);
+
+        app.push_frame(test_frame(2), Some(test_message("Engine", &[("One", 1.5)])));
+
+        assert_eq!(app.selected_signal_row, 0);
+    }
+
+    #[test]
+    fn trace_and_send_highlight_only_the_active_editor() {
+        let mut app = App::default();
+        app.handle_key(key(KeyCode::Char('/')));
+        assert!(rendered(&app).1 > 0);
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(rendered(&app).1, 0);
+
+        app.tab = SEND_TAB;
+        app.handle_key(key(KeyCode::Char('i')));
+        assert!(rendered(&app).1 > 0);
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(rendered(&app).1, 0);
+
+        app.handle_key(key(KeyCode::Char('d')));
+        assert!(rendered(&app).1 > 0);
+        app.handle_key(key(KeyCode::Esc));
+        assert_eq!(rendered(&app).1, 0);
+
+        app.tab = 6;
+        let (text, highlighted) = rendered(&app);
+        assert!(!text.contains('>'));
+        assert_eq!(highlighted, 0);
     }
 
     #[test]
