@@ -31,13 +31,15 @@ const PROPERTIES: [SendProperty; 13] = [
     SendProperty::LastError,
 ];
 
-fn focus_row_style(active: bool) -> Style {
+fn focus_row_style(active: bool, retain_inactive_context: bool) -> Style {
     if active {
         selected_row_style()
-    } else {
+    } else if retain_inactive_context {
         Style::default()
             .fg(Color::Cyan)
             .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default()
     }
 }
 
@@ -508,7 +510,7 @@ impl SendEditor {
             Row::new(["Name", "ID", "Bytes", "Mode", "Frame", "State", "Sent"])
                 .style(Style::default().add_modifier(Modifier::BOLD)),
         )
-        .row_highlight_style(focus_row_style(active))
+        .row_highlight_style(focus_row_style(active, true))
         .highlight_symbol(if active { "> " } else { "  " })
         .block(Block::default().borders(Borders::ALL).title(if active {
             " Messages [ACTIVE] "
@@ -549,7 +551,7 @@ impl SendEditor {
             Row::new(["Group", "Property", "Value", "Support"])
                 .style(Style::default().add_modifier(Modifier::BOLD)),
         )
-        .row_highlight_style(focus_row_style(active))
+        .row_highlight_style(focus_row_style(active, false))
         .highlight_symbol(if active { "> " } else { "  " })
         .block(Block::default().borders(Borders::ALL).title(if active {
             " Properties [ACTIVE] "
@@ -1012,7 +1014,15 @@ mod tests {
         }
     }
 
-    fn focus_backgrounds(editor: &SendEditor) -> (usize, usize) {
+    #[derive(Debug)]
+    struct FocusVisuals {
+        message_dark: usize,
+        property_dark: usize,
+        message_bold: usize,
+        property_bold: usize,
+    }
+
+    fn focus_visuals(editor: &SendEditor) -> FocusVisuals {
         let area = Rect::new(0, 0, 100, 30);
         let areas = Layout::default()
             .direction(Direction::Vertical)
@@ -1028,10 +1038,14 @@ mod tests {
             .draw(|frame| editor.render(frame, frame.area(), Some(&ready_fd_channel())))
             .unwrap();
         let buffer = terminal.backend().buffer();
-        (
-            dark_background_cells(buffer, areas[1]),
-            dark_background_cells(buffer, areas[2]),
-        )
+        let message_row = Rect::new(areas[1].x, areas[1].y + 2, areas[1].width, 1);
+        let property_row = Rect::new(areas[2].x, areas[2].y + 2, areas[2].width, 1);
+        FocusVisuals {
+            message_dark: dark_background_cells(buffer, message_row),
+            property_dark: dark_background_cells(buffer, property_row),
+            message_bold: bold_cells(buffer, message_row),
+            property_bold: bold_cells(buffer, property_row),
+        }
     }
 
     fn dark_background_cells(buffer: &Buffer, area: Rect) -> usize {
@@ -1041,23 +1055,33 @@ mod tests {
             .count()
     }
 
+    fn bold_cells(buffer: &Buffer, area: Rect) -> usize {
+        (area.y..area.y + area.height)
+            .flat_map(|y| (area.x..area.x + area.width).map(move |x| (x, y)))
+            .filter(|position| buffer[*position].modifier.contains(Modifier::BOLD))
+            .count()
+    }
+
     #[test]
-    fn left_and_right_move_the_active_background_between_tables() {
+    fn left_and_right_apply_asymmetric_focus_styles() {
         let mut editor = SendEditor::default();
 
-        let (messages, properties) = focus_backgrounds(&editor);
-        assert!(messages > 0);
-        assert_eq!(properties, 0);
+        let visuals = focus_visuals(&editor);
+        assert!(visuals.message_dark > 0);
+        assert_eq!(visuals.property_dark, 0);
+        assert_eq!(visuals.property_bold, 0);
 
         editor.handle_key(KeyCode::Right, None);
-        let (messages, properties) = focus_backgrounds(&editor);
-        assert_eq!(messages, 0);
-        assert!(properties > 0);
+        let visuals = focus_visuals(&editor);
+        assert_eq!(visuals.message_dark, 0);
+        assert!(visuals.message_bold > 0);
+        assert!(visuals.property_dark > 0);
 
         editor.handle_key(KeyCode::Left, None);
-        let (messages, properties) = focus_backgrounds(&editor);
-        assert!(messages > 0);
-        assert_eq!(properties, 0);
+        let visuals = focus_visuals(&editor);
+        assert!(visuals.message_dark > 0);
+        assert_eq!(visuals.property_dark, 0);
+        assert_eq!(visuals.property_bold, 0);
     }
 
     #[test]
