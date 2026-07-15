@@ -26,6 +26,13 @@ pub fn format_frame(frame: &CanFrame) -> String {
     )
 }
 
+pub fn format_bytes(data: &[u8]) -> String {
+    data.iter()
+        .map(|byte| format!("{byte:02X}"))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 pub fn format_decoded(message: &DecodedMessage) -> String {
     let signals = message
         .signals

@@ -11,15 +11,15 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use args::{
-    CaptureArgs, Cli, Command, InspectArgs, LinkArgs, LinkCommand, LinkSetArgs, LinkState,
-    LoopbackArgs, LoopbackCommand, LoopbackMode, LoopbackTestArgs, PeriodicArgs, ReplayArgs,
-    ReplayDirection, RestbusArgs, SendArgs,
+    BridgeArgs, CaptureArgs, Cli, Command, InspectArgs, LinkArgs, LinkCommand, LinkSetArgs,
+    LinkState, LoopbackArgs, LoopbackCommand, LoopbackMode, LoopbackTestArgs, PeriodicArgs,
+    ReplayArgs, ReplayDirection, RestbusArgs, SendArgs,
 };
 use bustra_core::{
     BitTiming, BitTimingLimits, Bus, CanFrame, CapabilitySupport, ChannelConfig, ControllerConfig,
     ControllerDiff, ControllerMode, ControllerSnapshot, Direction, FileLogWriter, FilterExpr,
-    FilterSet, FrameKind, LogReader, LogRecord, PeriodicSchedule, ProjectConfig, SessionHeader,
-    SocketConfig, load_project,
+    FilterSet, FrameKind, GatewayAction, GatewayEngine, GatewayMutation, LogReader, LogRecord,
+    PeriodicSchedule, ProjectConfig, SessionHeader, SocketConfig, load_project,
 };
 use bustra_dbc::Database;
 use bustra_socketcan::{
@@ -48,10 +48,179 @@ async fn run(cli: Cli) -> Result<()> {
         Command::Send(args) => send(args).await,
         Command::Periodic(args) => periodic(args).await,
         Command::Restbus(args) => restbus(args).await,
+        Command::Bridge(args) => bridge(args).await,
         Command::Inspect(args) => inspect(args),
         Command::Replay(args) => replay(args).await,
         Command::Tui(args) => tui_runtime::run(args).await,
     }
+}
+
+async fn bridge(args: BridgeArgs) -> Result<()> {
+    if args.source == args.destination {
+        bail!("bridge source and destination must differ to prevent an echo loop");
+    }
+    let filters = parse_filters(&args.filters)?;
+    let rewrite_id = args
+        .rewrite_id
+        .as_deref()
+        .map(str::parse)
+        .transpose()
+        .context("invalid --rewrite-id")?;
+    let xor_mask = args
+        .xor_data
+        .as_deref()
+        .map(display::parse_data)
+        .transpose()?
+        .unwrap_or_default();
+    let set_bytes = parse_byte_patches(&args.set_bytes)?;
+    let mutation = GatewayMutation {
+        rewrite_id,
+        xor_mask,
+        set_bytes,
+        duplicate: args.duplicate,
+        drop_every: args.drop_every,
+        delay: args.delay,
+    };
+    let mut engine = GatewayEngine::new(&args.destination, mutation.clone())?;
+    if args.dry_run {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "source": args.source,
+                "destination": args.destination,
+                "filters": args.filters,
+                "rewrite_id": mutation.rewrite_id.map(|id| id.to_string()),
+                "xor_mask": display::format_bytes(&mutation.xor_mask),
+                "set_bytes": mutation.set_bytes,
+                "drop_every": mutation.drop_every,
+                "duplicate": mutation.duplicate,
+                "delay_ns": mutation.delay.as_nanos(),
+                "max_rate": args.max_rate,
+                "fd": args.fd,
+            }))?
+        );
+        return Ok(());
+    }
+
+    let mut receiver = SocketCanBus::open_with_config(
+        &args.source,
+        args.fd,
+        &SocketConfig {
+            local_echo: true,
+            receive_own_messages: false,
+            ..SocketConfig::default()
+        },
+    )?;
+    let sender = SocketCanBus::open_with_config(
+        &args.destination,
+        args.fd,
+        &SocketConfig {
+            local_echo: false,
+            receive_own_messages: false,
+            ..SocketConfig::default()
+        },
+    )?;
+    let minimum_interval = args
+        .max_rate
+        .map(|rate| Duration::from_secs_f64(1.0 / rate));
+    let mut next_allowed = Instant::now();
+    let mut ctrl_c = Box::pin(tokio::signal::ctrl_c());
+    loop {
+        let frame = tokio::select! {
+            signal = &mut ctrl_c => {
+                signal.context("failed to listen for Ctrl-C")?;
+                break;
+            }
+            result = receiver.receive() => result?,
+        };
+        if !filters.matches(&frame) {
+            continue;
+        }
+        let action = engine.process(&frame)?;
+        match action {
+            GatewayAction::Drop { matched_index } => {
+                if args.json {
+                    println!(
+                        "{}",
+                        serde_json::json!({"event":"drop", "matched_index":matched_index})
+                    );
+                }
+            }
+            GatewayAction::Forward {
+                matched_index,
+                mut frames,
+                delay,
+            } => {
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+                if let Some(interval) = minimum_interval {
+                    tokio::time::sleep_until(next_allowed.into()).await;
+                    next_allowed = Instant::now() + interval;
+                }
+                for frame in &mut frames {
+                    frame.timestamp_ns = now_ns();
+                    sender.send(frame).await?;
+                }
+                if args.json {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "event":"forward",
+                            "matched_index":matched_index,
+                            "copies":frames.len(),
+                            "frame":frames.first(),
+                        })
+                    );
+                }
+            }
+        }
+        if args.count.is_some_and(|count| engine.matched() >= count) {
+            break;
+        }
+    }
+    if args.json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "event":"summary",
+                "matched":engine.matched(),
+                "dropped":engine.dropped(),
+                "forwarded":engine.forwarded(),
+            })
+        );
+    } else {
+        println!(
+            "bridge {} -> {}: matched={} dropped={} output-frames={}",
+            args.source,
+            args.destination,
+            engine.matched(),
+            engine.dropped(),
+            engine.forwarded()
+        );
+    }
+    Ok(())
+}
+
+fn parse_byte_patches(values: &[String]) -> Result<Vec<(usize, u8)>> {
+    values
+        .iter()
+        .map(|assignment| {
+            let (index, value) = assignment.split_once('=').with_context(|| {
+                format!("invalid byte patch `{assignment}`; expected INDEX=VALUE")
+            })?;
+            let index = index
+                .parse::<usize>()
+                .with_context(|| format!("invalid byte index in `{assignment}`"))?;
+            let value = value.trim();
+            let value = value
+                .strip_prefix("0x")
+                .or_else(|| value.strip_prefix("0X"))
+                .map_or_else(|| value.parse::<u8>(), |hex| u8::from_str_radix(hex, 16))
+                .with_context(|| format!("invalid byte value in `{assignment}`"))?;
+            Ok((index, value))
+        })
+        .collect()
 }
 
 async fn loopback(args: LoopbackArgs) -> Result<()> {

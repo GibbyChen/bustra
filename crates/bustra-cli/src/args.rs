@@ -33,12 +33,60 @@ pub enum Command {
     Periodic(PeriodicArgs),
     /// Run every enabled periodic message in a project as a Restbus simulation.
     Restbus(RestbusArgs),
+    /// Forward frames through a directional gateway with optional fault injection.
+    Bridge(BridgeArgs),
     /// Inspect a Bustra JSONL log without a CAN interface.
     Inspect(InspectArgs),
     /// Replay frames from a Bustra JSONL log.
     Replay(ReplayArgs),
     /// Open the interactive terminal UI.
     Tui(TuiArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct BridgeArgs {
+    /// Source SocketCAN interface.
+    #[arg(long = "from")]
+    pub source: String,
+    /// Destination SocketCAN interface.
+    #[arg(long = "to")]
+    pub destination: String,
+    /// Filter expression; repeat to OR expressions.
+    #[arg(short, long = "filter")]
+    pub filters: Vec<String>,
+    /// Rewrite matching frames to this CAN ID.
+    #[arg(long)]
+    pub rewrite_id: Option<String>,
+    /// XOR mask bytes applied by payload position.
+    #[arg(long)]
+    pub xor_data: Option<String>,
+    /// Set one payload byte as INDEX=VALUE; VALUE accepts decimal or 0x hex.
+    #[arg(long = "set-byte")]
+    pub set_bytes: Vec<String>,
+    /// Drop every Nth matching frame.
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+    pub drop_every: Option<u64>,
+    /// Number of extra copies to send for every forwarded frame.
+    #[arg(long, default_value_t = 0)]
+    pub duplicate: u8,
+    /// Delay each forwarded group.
+    #[arg(long, default_value = "0s", value_parser = parse_duration)]
+    pub delay: Duration,
+    /// Limit forwarded input frames per second.
+    #[arg(long, value_parser = parse_speed)]
+    pub max_rate: Option<f64>,
+    /// Stop after this many matching source frames.
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+    pub count: Option<u64>,
+    /// Open both interfaces for CAN FD.
+    #[arg(long)]
+    pub fd: bool,
+    /// Print the resolved rule without opening either interface.
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Emit JSON events and summary.
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Debug, Args)]

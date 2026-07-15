@@ -5,6 +5,7 @@ pub mod config;
 pub mod controller;
 pub mod filter;
 pub mod frame;
+pub mod gateway;
 pub mod log;
 pub mod scheduler;
 pub mod statistics;
@@ -21,6 +22,7 @@ pub use controller::{
 };
 pub use filter::{FilterError, FilterExpr, FilterSet};
 pub use frame::{CanFrame, CanId, Direction, FrameError, FrameKind, IdFormat};
+pub use gateway::{GatewayAction, GatewayEngine, GatewayError, GatewayMutation};
 pub use log::{
     FileLogWriter, LogError, LogReader, LogRecord, LogWriter, SessionHeader, SessionSummary,
 };
