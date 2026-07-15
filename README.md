@@ -154,7 +154,7 @@ bustra tui --project examples/project.yaml --history-samples 10000 --plot-window
 - `f`/`b`：在 Send 页切换 CAN FD/BRS；`s` 发送。
 - Controller 页 `Up`/`Down` 选择属性，`Enter`/`e` 编辑，`Space` 切换布尔值，`a` 预览并
   确认 Apply，`r` 刷新，`x` 丢弃草稿。
-- `?`：帮助；`q` 或 `Ctrl-C`：退出。
+- `?`：帮助，仅显示 Global 和当前视图指令；`q` 或 `Ctrl-C`：退出。
 
 Send 和 Status 页面会显示实际目标接口、驱动、链路/控制器状态、socket 模式、FD 能力、
 FD controller mode 及 local echo 状态。Send 页按 `f` 切换到 FD 前会检查设备能力、实际
@@ -165,6 +165,8 @@ Send 页保留内核原始错误，并针对接口 DOWN、BUS-OFF 和 FD 配置�
 Controller 页根据驱动报告的能力开放 nominal/data timing、终端电阻和 controller modes。
 Apply 会展示 diff 和需要临时 DOWN 的字段，确认后应用设置并恢复目标链路状态；没有独立的
 Restart 操作，Apply 后若控制器仍为 BUS-OFF 会自动恢复。Apply 期间允许接收和绘图暂停。
+Controller 页不保留独立 Action 面板，操作错误通过可关闭弹窗完整显示，Apply 失败时保留
+草稿以便修正或重试。
 修改真实接口需要 `CAP_NET_ADMIN`，TUI 不会自动调用 `sudo`。FD controller mode 与当前
 Socket 模式相互独立，修改 FD mode 后如需发送 FD 帧，仍须使用 `channel.fd: true` 重启 TUI。
 

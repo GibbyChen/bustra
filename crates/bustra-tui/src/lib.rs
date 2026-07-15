@@ -36,6 +36,26 @@ const TABS: [&str; 7] = [
     "Status",
 ];
 
+fn help_text(tab: usize) -> String {
+    let view = TABS.get(tab).copied().unwrap_or("Unknown");
+    let commands = match tab {
+        0 => "  /            Edit search\n  Space        Pause/resume Trace presentation",
+        3 => {
+            "  Up / Down    Select signal\n  + / -        Change time window\n  a            Toggle autoscale/include-zero"
+        }
+        4 => {
+            "  i / d        Edit CAN ID / data\n  f / b        Toggle CAN FD / BRS\n  s            Send frame"
+        }
+        CONTROLLER_TAB => {
+            "  Up / Down    Select property\n  Enter / e    Edit value\n  Space        Toggle boolean\n  a            Preview/apply\n  r / x        Refresh/discard draft"
+        }
+        _ => "  No view-specific commands",
+    };
+    format!(
+        "Global\n  q / Ctrl-C  Quit\n  Tab          Next view\n  Shift-Tab    Previous view\n  ?            Toggle help\n  Esc          Close help\n\n{view} view\n{commands}"
+    )
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PlotConfig {
     pub history_samples: usize,
@@ -912,14 +932,12 @@ impl App {
     }
 
     fn render_help(&self, frame: &mut Frame<'_>) {
-        let area = centered_rect(64, 60, frame.area());
+        let area = centered_rect(68, 76, frame.area());
         frame.render_widget(Clear, area);
         frame.render_widget(
-            Paragraph::new(
-                "Global\n  q / Ctrl-C  Quit\n  Tab          Next view\n  Shift-Tab    Previous view\n  /            Edit search\n  Space        Pause/resume Trace presentation\n  ? / Esc      Toggle help\n\nPlots view\n  Up / Down    Select signal\n  + / -        Change time window\n  a            Toggle autoscale/include-zero\n\nSend view\n  i / d        Edit CAN ID / data\n  f / b        Toggle CAN FD / BRS\n  s            Send frame\n\nController view\n  Up / Down    Select property\n  Enter / e    Edit value\n  Space        Toggle boolean\n  a            Preview/apply\n  r / x        Refresh/discard draft",
-            )
-            .alignment(Alignment::Left)
-            .block(Block::default().borders(Borders::ALL).title(" Help ")),
+            Paragraph::new(help_text(self.tab))
+                .alignment(Alignment::Left)
+                .block(Block::default().borders(Borders::ALL).title(" Help ")),
             area,
         );
     }
@@ -1212,6 +1230,24 @@ mod tests {
         assert_eq!(app.paused_trace.as_ref().unwrap().len(), 1);
         assert_eq!(app.trace.len(), 2);
         assert_eq!(app.statistics.snapshot()[0].1.count, 2);
+    }
+
+    #[test]
+    fn help_contains_only_global_and_current_view_commands() {
+        for (tab, current) in TABS.iter().enumerate() {
+            let help = help_text(tab);
+            assert!(help.contains("Global"));
+            assert!(help.contains(&format!("{current} view")));
+            for other in TABS.iter().filter(|title| *title != current) {
+                assert!(!help.contains(&format!("{other} view")));
+            }
+        }
+
+        assert!(help_text(0).contains("Edit search"));
+        assert!(!help_text(0).contains("Send frame"));
+        assert!(help_text(4).contains("Send frame"));
+        assert!(!help_text(4).contains("Edit search"));
+        assert!(help_text(1).contains("No view-specific commands"));
     }
 
     #[test]

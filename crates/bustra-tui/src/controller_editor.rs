@@ -104,13 +104,13 @@ pub(crate) struct ControllerEditor {
     input: Option<FieldInput>,
     confirmation: Option<ControllerDiff>,
     applying: bool,
-    message: Option<String>,
-    message_is_error: bool,
+    status: Option<String>,
+    error: Option<String>,
 }
 
 impl ControllerEditor {
     pub(crate) fn has_modal(&self) -> bool {
-        self.input.is_some() || self.confirmation.is_some()
+        self.error.is_some() || self.input.is_some() || self.confirmation.is_some()
     }
 
     pub(crate) fn set_snapshot(&mut self, snapshot: ControllerSnapshot) {
@@ -119,8 +119,7 @@ impl ControllerEditor {
         self.applying = false;
         self.selected = self.selected.min(FIELDS.len().saturating_sub(1));
         if was_refreshing {
-            self.message_is_error = false;
-            self.message = Some("controller snapshot refreshed".to_owned());
+            self.status = Some("snapshot refreshed".to_owned());
         }
     }
 
@@ -135,24 +134,26 @@ impl ControllerEditor {
         self.applying = false;
         self.confirmation = None;
         self.input = None;
-        self.message_is_error = false;
-        self.message = Some(if warnings.is_empty() {
+        self.error = None;
+        self.status = Some(if warnings.is_empty() {
             format!("applied {changes} controller change(s)")
         } else {
-            format!(
-                "applied {changes} controller change(s); warning: {}",
-                warnings.join("; ")
-            )
+            format!("applied {changes} change(s), {} warning(s)", warnings.len())
         });
     }
 
     pub(crate) fn operation_error(&mut self, error: String) {
         self.applying = false;
-        self.message_is_error = true;
-        self.message = Some(error);
+        self.confirmation = None;
+        self.input = None;
+        self.status = None;
+        self.error = Some(error);
     }
 
     pub(crate) fn handle_key(&mut self, key: KeyCode) -> ControllerKeyResult {
+        if self.error.is_some() {
+            return self.handle_error_key(key);
+        }
         if self.confirmation.is_some() {
             return self.handle_confirmation_key(key);
         }
@@ -181,15 +182,13 @@ impl ControllerEditor {
             }
             KeyCode::Char('x') => {
                 self.draft = ControllerConfig::default();
-                self.message_is_error = false;
-                self.message = Some("controller draft discarded".to_owned());
+                self.status = Some("draft discarded".to_owned());
                 ControllerKeyResult::Handled
             }
             KeyCode::Char('r') => {
                 self.draft = ControllerConfig::default();
                 self.applying = true;
-                self.message_is_error = false;
-                self.message = Some("refreshing controller snapshot".to_owned());
+                self.status = Some("refreshing snapshot".to_owned());
                 ControllerKeyResult::Action(ControllerAction::Refresh)
             }
             KeyCode::Char('a') => {
@@ -207,24 +206,28 @@ impl ControllerEditor {
                     .block(Block::default().borders(Borders::ALL).title(" Controller ")),
                 area,
             );
+            if let Some(error) = &self.error {
+                self.render_error(frame, error);
+            }
             return;
         };
         let capabilities = ControllerEditCapabilities::from_controller(snapshot);
         let areas = Layout::default()
             .direction(Direction::Vertical)
-            .constraints([
-                Constraint::Length(3),
-                Constraint::Min(8),
-                Constraint::Length(5),
-            ])
+            .constraints([Constraint::Length(3), Constraint::Min(8)])
             .split(area);
+        let status = if self.applying {
+            Some("APPLYING")
+        } else {
+            self.status.as_deref()
+        };
         let title = format!(
             "{} driver={} link={} state={:?}{}",
             snapshot.interface,
             snapshot.driver.as_deref().unwrap_or("unknown"),
             if snapshot.is_up { "UP" } else { "DOWN" },
             snapshot.state,
-            if self.applying { " APPLYING" } else { "" }
+            status.map_or_else(String::new, |status| format!(" | {status}"))
         );
         frame.render_widget(
             Paragraph::new(title)
@@ -267,28 +270,20 @@ impl ControllerEditor {
         let mut state = TableState::default().with_selected(Some(self.selected));
         frame.render_stateful_widget(table, areas[1], &mut state);
 
-        let message = self
-            .message
-            .as_deref()
-            .unwrap_or("Up/Down select  Enter/e edit  Space toggle  a apply  r refresh  x discard");
-        let style = if self.message_is_error {
-            Style::default().fg(Color::Red)
-        } else {
-            Style::default().fg(Color::Cyan)
-        };
-        frame.render_widget(
-            Paragraph::new(message)
-                .style(style)
-                .block(Block::default().borders(Borders::ALL).title(" Action "))
-                .wrap(Wrap { trim: false }),
-            areas[2],
-        );
-
-        if let Some(diff) = &self.confirmation {
+        if let Some(error) = &self.error {
+            self.render_error(frame, error);
+        } else if let Some(diff) = &self.confirmation {
             self.render_confirmation(frame, diff);
         } else if let Some(input) = &self.input {
             self.render_input(frame, input);
         }
+    }
+
+    fn handle_error_key(&mut self, key: KeyCode) -> ControllerKeyResult {
+        if matches!(key, KeyCode::Enter | KeyCode::Esc) {
+            self.error = None;
+        }
+        ControllerKeyResult::Handled
     }
 
     fn handle_confirmation_key(&mut self, key: KeyCode) -> ControllerKeyResult {
@@ -296,8 +291,7 @@ impl ControllerEditor {
             KeyCode::Char('y') | KeyCode::Char('Y') => {
                 self.confirmation = None;
                 self.applying = true;
-                self.message_is_error = false;
-                self.message = Some("applying controller configuration".to_owned());
+                self.status = Some("applying controller configuration".to_owned());
                 ControllerKeyResult::Action(ControllerAction::Apply(self.draft.clone()))
             }
             KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
@@ -316,8 +310,7 @@ impl ControllerEditor {
             KeyCode::Enter => {
                 let input = self.input.take().expect("input exists");
                 if let Err(error) = self.commit_input(input.field, &input.value) {
-                    self.message_is_error = true;
-                    self.message = Some(error);
+                    self.operation_error(error);
                 }
             }
             KeyCode::Backspace => {
@@ -337,6 +330,7 @@ impl ControllerEditor {
 
     fn edit_selected(&mut self) {
         let Some(snapshot) = &self.snapshot else {
+            self.operation_error("controller snapshot is unavailable".to_owned());
             return;
         };
         let field = FIELDS[self.selected];
@@ -352,11 +346,12 @@ impl ControllerEditor {
             .draft_value_raw(field)
             .unwrap_or_else(|| self.current_value_raw(field, snapshot).unwrap_or_default());
         self.input = Some(FieldInput { field, value });
-        self.message = None;
+        self.status = None;
     }
 
     fn toggle_selected(&mut self) {
         let Some(snapshot) = &self.snapshot else {
+            self.operation_error("controller snapshot is unavailable".to_owned());
             return;
         };
         let field = FIELDS[self.selected];
@@ -374,13 +369,11 @@ impl ControllerEditor {
                 self.draft.modes.insert(mode, value);
             }
             _ => {
-                self.message_is_error = true;
-                self.message = Some("selected property requires numeric editing".to_owned());
+                self.operation_error("selected property requires numeric editing".to_owned());
                 return;
             }
         }
-        self.message_is_error = false;
-        self.message = Some(format!("draft updated: {}", field.label()));
+        self.status = None;
     }
 
     fn preview_apply(&mut self) {
@@ -395,11 +388,10 @@ impl ControllerEditor {
         }
         let diff = ControllerDiff::between(snapshot, &self.draft);
         if diff.is_empty() {
-            self.message_is_error = false;
-            self.message = Some("controller draft has no changes".to_owned());
+            self.status = Some("no draft changes".to_owned());
             return;
         }
-        self.message = None;
+        self.status = None;
         self.confirmation = Some(diff);
     }
 
@@ -424,8 +416,7 @@ impl ControllerEditor {
                 return Err("boolean property cannot be edited as text".to_owned());
             }
         }
-        self.message_is_error = false;
-        self.message = Some(format!("draft updated: {}", field.label()));
+        self.status = None;
         Ok(())
     }
 
@@ -454,8 +445,7 @@ impl ControllerEditor {
     }
 
     fn unsupported_message(&mut self, field: ControllerField) {
-        self.message_is_error = true;
-        self.message = Some(format!(
+        self.operation_error(format!(
             "controller property `{}` is unsupported",
             field.label()
         ));
@@ -581,6 +571,22 @@ impl ControllerEditor {
                     Block::default()
                         .borders(Borders::ALL)
                         .title(" Edit Controller Property "),
+                )
+                .wrap(Wrap { trim: false }),
+            area,
+        );
+    }
+
+    fn render_error(&self, frame: &mut Frame<'_>, error: &str) {
+        let area = centered_rect(90, 50, frame.area());
+        frame.render_widget(Clear, area);
+        frame.render_widget(
+            Paragraph::new(format!("{error}\n\nEnter/Esc close"))
+                .style(Style::default().fg(Color::Red))
+                .block(
+                    Block::default()
+                        .borders(Borders::ALL)
+                        .title(" Controller Error "),
                 )
                 .wrap(Wrap { trim: false }),
             area,
@@ -723,9 +729,9 @@ mod tests {
         assert!(editor.input.is_none());
         assert!(
             editor
-                .message
+                .error
                 .as_deref()
-                .is_some_and(|message| message.contains("unsupported"))
+                .is_some_and(|error| error.contains("unsupported"))
         );
     }
 
@@ -772,6 +778,44 @@ mod tests {
     }
 
     #[test]
+    fn controller_view_has_no_action_panel() {
+        let backend = TestBackend::new(100, 30);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let mut editor = ControllerEditor::default();
+        editor.set_snapshot(snapshot());
+
+        terminal
+            .draw(|frame| editor.render(frame, frame.area()))
+            .unwrap();
+        let rendered = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+
+        assert!(rendered.contains("Properties"));
+        assert!(!rendered.contains("Action"));
+    }
+
+    #[test]
+    fn error_modal_closes_without_discarding_draft() {
+        let mut editor = ControllerEditor::default();
+        editor.set_snapshot(snapshot());
+        editor.draft.bitrate = Some(250_000);
+        editor.operation_error("apply failed".to_owned());
+
+        assert!(editor.has_modal());
+        assert_eq!(
+            editor.handle_key(KeyCode::Enter),
+            ControllerKeyResult::Handled
+        );
+        assert!(editor.error.is_none());
+        assert_eq!(editor.draft.bitrate, Some(250_000));
+    }
+
+    #[test]
     fn renders_complete_controller_error_reason() {
         let backend = TestBackend::new(80, 24);
         let mut terminal = Terminal::new(backend).unwrap();
@@ -793,6 +837,7 @@ mod tests {
             .map(|cell| cell.symbol())
             .collect::<String>();
 
+        assert!(rendered.contains("Controller Error"));
         assert!(rendered.contains("Operation not permitted"));
     }
 }
