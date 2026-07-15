@@ -18,6 +18,14 @@ fn default_true() -> bool {
     true
 }
 
+fn default_history_samples() -> usize {
+    2_000
+}
+
+fn default_plot_window_seconds() -> u64 {
+    10
+}
+
 /// A complete, Git-friendly Bustra project configuration.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProjectConfig {
@@ -33,6 +41,8 @@ pub struct ProjectConfig {
     pub recording: RecordingConfig,
     #[serde(default)]
     pub periodic: Vec<PeriodicFrameConfig>,
+    #[serde(default)]
+    pub visualization: VisualizationConfig,
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
 }
@@ -46,6 +56,7 @@ impl Default for ProjectConfig {
             filters: Vec::new(),
             recording: RecordingConfig::default(),
             periodic: Vec::new(),
+            visualization: VisualizationConfig::default(),
             extra: BTreeMap::new(),
         }
     }
@@ -92,6 +103,16 @@ impl ProjectConfig {
                     periodic.id
                 )));
             }
+        }
+        if self.visualization.history_samples == 0 {
+            return Err(ConfigError::Validation(
+                "visualization.history_samples must be greater than zero".to_owned(),
+            ));
+        }
+        if self.visualization.plot_window_seconds == 0 {
+            return Err(ConfigError::Validation(
+                "visualization.plot_window_seconds must be greater than zero".to_owned(),
+            ));
         }
         Ok(())
     }
@@ -158,6 +179,26 @@ impl Default for SocketConfig {
             receive_own_messages: false,
             join_filters: false,
             error_frames: ErrorFramePolicy::None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VisualizationConfig {
+    #[serde(default = "default_history_samples")]
+    pub history_samples: usize,
+    #[serde(default = "default_plot_window_seconds")]
+    pub plot_window_seconds: u64,
+    #[serde(default = "default_true")]
+    pub autoscale: bool,
+}
+
+impl Default for VisualizationConfig {
+    fn default() -> Self {
+        Self {
+            history_samples: default_history_samples(),
+            plot_window_seconds: default_plot_window_seconds(),
+            autoscale: true,
         }
     }
 }

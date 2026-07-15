@@ -9,13 +9,33 @@ use ratatui::{
     Frame,
     layout::{Alignment, Constraint, Direction as LayoutDirection, Layout, Rect},
     style::{Color, Modifier, Style},
+    symbols,
     text::{Line, Span},
-    widgets::{Block, Borders, Clear, Paragraph, Row, Table, Tabs, Wrap},
+    widgets::{
+        Axis, Block, Borders, Chart, Clear, Dataset, GraphType, Paragraph, Row, Table, Tabs, Wrap,
+    },
 };
 use tokio::sync::mpsc;
 
 const TRACE_CAPACITY: usize = 2_000;
-const TABS: [&str; 5] = ["Trace", "Messages", "Signals", "Send", "Status"];
+const TABS: [&str; 6] = ["Trace", "Messages", "Signals", "Plots", "Send", "Status"];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlotConfig {
+    pub history_samples: usize,
+    pub window: Duration,
+    pub autoscale: bool,
+}
+
+impl Default for PlotConfig {
+    fn default() -> Self {
+        Self {
+            history_samples: 2_000,
+            window: Duration::from_secs(10),
+            autoscale: true,
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct DecodedMessageView {
@@ -27,6 +47,7 @@ pub struct DecodedMessageView {
 pub struct DecodedSignalView {
     pub name: String,
     pub value: String,
+    pub numeric_value: f64,
     pub unit: String,
 }
 
@@ -64,6 +85,25 @@ struct TraceEntry {
     decoded: Option<DecodedMessageView>,
 }
 
+#[derive(Debug, Clone)]
+struct SignalSeries {
+    id: CanId,
+    message: String,
+    signal: String,
+    unit: String,
+    samples: VecDeque<(i64, f64)>,
+}
+
+impl SignalSeries {
+    fn label(&self) -> String {
+        format!("{}.{}", self.message, self.signal)
+    }
+
+    fn latest(&self) -> Option<f64> {
+        self.samples.back().map(|(_, value)| *value)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Editor {
     Search,
@@ -77,7 +117,10 @@ struct App {
     paused_trace: Option<Vec<TraceEntry>>,
     statistics: FrameStatistics,
     latest_decoded: Vec<(CanId, DecodedMessageView)>,
+    signal_series: Vec<SignalSeries>,
     selected_message: usize,
+    selected_signal: usize,
+    plot_config: PlotConfig,
     editor: Option<Editor>,
     search: String,
     send_id: String,
@@ -95,13 +138,22 @@ struct App {
 
 impl Default for App {
     fn default() -> Self {
+        Self::with_plot_config(PlotConfig::default())
+    }
+}
+
+impl App {
+    fn with_plot_config(plot_config: PlotConfig) -> Self {
         Self {
             tab: 0,
             trace: VecDeque::with_capacity(TRACE_CAPACITY),
             paused_trace: None,
             statistics: FrameStatistics::default(),
             latest_decoded: Vec::new(),
+            signal_series: Vec::new(),
             selected_message: 0,
+            selected_signal: 0,
+            plot_config,
             editor: None,
             search: String::new(),
             send_id: "0x123".to_owned(),
@@ -117,9 +169,7 @@ impl Default for App {
             last_error: None,
         }
     }
-}
 
-impl App {
     fn apply_runtime_event(&mut self, event: RuntimeEvent) {
         match event {
             RuntimeEvent::Frame { frame, decoded } => self.push_frame(frame, decoded),
@@ -145,6 +195,7 @@ impl App {
             Direction::Tx => self.tx += 1,
         }
         if let Some(message) = &decoded {
+            self.update_signal_series(frame.timestamp_ns, frame.id, message);
             if let Some((_, current)) = self
                 .latest_decoded
                 .iter_mut()
@@ -160,6 +211,43 @@ impl App {
             self.trace.pop_front();
         }
         self.trace.push_back(TraceEntry { frame, decoded });
+    }
+
+    fn update_signal_series(&mut self, timestamp_ns: i64, id: CanId, message: &DecodedMessageView) {
+        for signal in &message.signals {
+            if !signal.numeric_value.is_finite() {
+                continue;
+            }
+            let index = self
+                .signal_series
+                .iter()
+                .position(|series| {
+                    series.id == id
+                        && series.message == message.name
+                        && series.signal == signal.name
+                })
+                .unwrap_or_else(|| {
+                    self.signal_series.push(SignalSeries {
+                        id,
+                        message: message.name.clone(),
+                        signal: signal.name.clone(),
+                        unit: signal.unit.clone(),
+                        samples: VecDeque::with_capacity(self.plot_config.history_samples),
+                    });
+                    self.signal_series.len() - 1
+                });
+            let series = &mut self.signal_series[index];
+            if series.samples.len() == self.plot_config.history_samples {
+                series.samples.pop_front();
+            }
+            series
+                .samples
+                .push_back((timestamp_ns, signal.numeric_value));
+        }
+        self.signal_series.sort_by_key(SignalSeries::label);
+        self.selected_signal = self
+            .selected_signal
+            .min(self.signal_series.len().saturating_sub(1));
     }
 
     fn handle_key(&mut self, key: KeyEvent) -> Option<UserCommand> {
@@ -203,36 +291,66 @@ impl App {
                 None
             }
             KeyCode::Up => {
-                self.selected_message = self.selected_message.saturating_sub(1);
+                if self.tab == 3 {
+                    self.selected_signal = self.selected_signal.saturating_sub(1);
+                } else {
+                    self.selected_message = self.selected_message.saturating_sub(1);
+                }
                 None
             }
             KeyCode::Down => {
-                self.selected_message = self
-                    .selected_message
-                    .saturating_add(1)
-                    .min(self.latest_decoded.len().saturating_sub(1));
+                if self.tab == 3 {
+                    self.selected_signal = self
+                        .selected_signal
+                        .saturating_add(1)
+                        .min(self.signal_series.len().saturating_sub(1));
+                } else {
+                    self.selected_message = self
+                        .selected_message
+                        .saturating_add(1)
+                        .min(self.latest_decoded.len().saturating_sub(1));
+                }
                 None
             }
-            KeyCode::Char('i') if self.tab == 3 => {
+            KeyCode::Char('+') | KeyCode::Char('=') if self.tab == 3 => {
+                self.plot_config.window = self
+                    .plot_config
+                    .window
+                    .saturating_add(Duration::from_secs(1));
+                None
+            }
+            KeyCode::Char('-') if self.tab == 3 => {
+                self.plot_config.window = self
+                    .plot_config
+                    .window
+                    .saturating_sub(Duration::from_secs(1))
+                    .max(Duration::from_secs(1));
+                None
+            }
+            KeyCode::Char('a') if self.tab == 3 => {
+                self.plot_config.autoscale = !self.plot_config.autoscale;
+                None
+            }
+            KeyCode::Char('i') if self.tab == 4 => {
                 self.editor = Some(Editor::SendId);
                 None
             }
-            KeyCode::Char('d') if self.tab == 3 => {
+            KeyCode::Char('d') if self.tab == 4 => {
                 self.editor = Some(Editor::SendData);
                 None
             }
-            KeyCode::Char('f') if self.tab == 3 => {
+            KeyCode::Char('f') if self.tab == 4 => {
                 self.send_fd = !self.send_fd;
                 if !self.send_fd {
                     self.send_brs = false;
                 }
                 None
             }
-            KeyCode::Char('b') if self.tab == 3 && self.send_fd => {
+            KeyCode::Char('b') if self.tab == 4 && self.send_fd => {
                 self.send_brs = !self.send_brs;
                 None
             }
-            KeyCode::Char('s') if self.tab == 3 => Some(UserCommand::Send(SendRequest {
+            KeyCode::Char('s') if self.tab == 4 => Some(UserCommand::Send(SendRequest {
                 id: self.send_id.clone(),
                 data: self.send_data.clone(),
                 is_fd: self.send_fd,
@@ -288,7 +406,8 @@ impl App {
             0 => self.render_trace(frame, layout[1]),
             1 => self.render_messages(frame, layout[1]),
             2 => self.render_signals(frame, layout[1]),
-            3 => self.render_send(frame, layout[1]),
+            3 => self.render_plots(frame, layout[1]),
+            4 => self.render_send(frame, layout[1]),
             _ => self.render_status(frame, layout[1]),
         }
         let mode = self.editor.map_or_else(
@@ -448,6 +567,117 @@ impl App {
         frame.render_widget(table, area);
     }
 
+    fn render_plots(&self, frame: &mut Frame<'_>, area: Rect) {
+        if self.signal_series.is_empty() {
+            frame.render_widget(
+                Paragraph::new("No numeric DBC signals received yet.").block(
+                    Block::default()
+                        .borders(Borders::ALL)
+                        .title(" Signal plots "),
+                ),
+                area,
+            );
+            return;
+        }
+        let areas = Layout::default()
+            .direction(LayoutDirection::Horizontal)
+            .constraints([Constraint::Length(38), Constraint::Min(30)])
+            .split(area);
+        let rows = self
+            .signal_series
+            .iter()
+            .enumerate()
+            .map(|(index, series)| {
+                let style = if index == self.selected_signal {
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default()
+                };
+                Row::new(vec![
+                    series.id.to_string(),
+                    series.label(),
+                    series
+                        .latest()
+                        .map_or_else(|| "-".to_owned(), |value| format!("{value:.3}")),
+                    series.unit.clone(),
+                ])
+                .style(style)
+            });
+        frame.render_widget(
+            Table::new(
+                rows,
+                [
+                    Constraint::Length(9),
+                    Constraint::Min(14),
+                    Constraint::Length(10),
+                    Constraint::Length(7),
+                ],
+            )
+            .header(Row::new(["ID", "Signal", "Latest", "Unit"]))
+            .block(Block::default().borders(Borders::ALL).title(" Signals ")),
+            areas[0],
+        );
+
+        let series = &self.signal_series[self.selected_signal];
+        let Some((latest_timestamp, _)) = series.samples.back() else {
+            return;
+        };
+        let window_ns = i64::try_from(self.plot_config.window.as_nanos()).unwrap_or(i64::MAX);
+        let first_timestamp = latest_timestamp.saturating_sub(window_ns);
+        let points = series
+            .samples
+            .iter()
+            .filter(|(timestamp, _)| *timestamp >= first_timestamp)
+            .map(|(timestamp, value)| {
+                (
+                    (*timestamp - *latest_timestamp) as f64 / 1_000_000_000.0,
+                    *value,
+                )
+            })
+            .collect::<Vec<_>>();
+        let (minimum, maximum, average) = signal_summary(&points);
+        let (y_minimum, y_maximum) = plot_bounds(minimum, maximum, self.plot_config.autoscale);
+        let window_seconds = self.plot_config.window.as_secs_f64();
+        let title = format!(
+            " {} [{}] samples={} min={minimum:.3} avg={average:.3} max={maximum:.3} ",
+            series.label(),
+            series.unit,
+            points.len()
+        );
+        let chart = Chart::new(vec![
+            Dataset::default()
+                .name(series.label())
+                .marker(symbols::Marker::Braille)
+                .graph_type(GraphType::Line)
+                .style(Style::default().fg(Color::Cyan))
+                .data(&points),
+        ])
+        .block(Block::default().borders(Borders::ALL).title(title))
+        .x_axis(
+            Axis::default()
+                .title("seconds")
+                .bounds([-window_seconds, 0.0])
+                .labels([
+                    format!("-{window_seconds:.0}"),
+                    format!("-{:.0}", window_seconds / 2.0),
+                    "0".to_owned(),
+                ]),
+        )
+        .y_axis(
+            Axis::default()
+                .title(series.unit.clone())
+                .bounds([y_minimum, y_maximum])
+                .labels([
+                    format!("{y_minimum:.2}"),
+                    format!("{:.2}", (y_minimum + y_maximum) / 2.0),
+                    format!("{y_maximum:.2}"),
+                ]),
+        );
+        frame.render_widget(chart, areas[1]);
+    }
+
     fn render_send(&self, frame: &mut Frame<'_>, area: Rect) {
         let text = vec![
             Line::from(vec![
@@ -513,7 +743,7 @@ impl App {
         frame.render_widget(Clear, area);
         frame.render_widget(
             Paragraph::new(
-                "Global\n  q / Ctrl-C  Quit\n  Tab          Next view\n  Shift-Tab    Previous view\n  /            Edit search\n  Space        Pause/resume Trace presentation\n  ? / Esc      Toggle help\n\nSend view\n  i            Edit CAN ID\n  d            Edit hexadecimal data\n  f            Toggle CAN FD\n  b            Toggle BRS\n  s            Send frame",
+                "Global\n  q / Ctrl-C  Quit\n  Tab          Next view\n  Shift-Tab    Previous view\n  /            Edit search\n  Space        Pause/resume Trace presentation\n  ? / Esc      Toggle help\n\nPlots view\n  Up / Down    Select signal\n  + / -        Change time window\n  a            Toggle autoscale/include-zero\n\nSend view\n  i            Edit CAN ID\n  d            Edit hexadecimal data\n  f            Toggle CAN FD\n  b            Toggle BRS\n  s            Send frame",
             )
             .alignment(Alignment::Left)
             .block(Block::default().borders(Borders::ALL).title(" Help ")),
@@ -523,11 +753,19 @@ impl App {
 }
 
 pub async fn run(
-    mut events: mpsc::Receiver<RuntimeEvent>,
+    events: mpsc::Receiver<RuntimeEvent>,
     commands: mpsc::Sender<UserCommand>,
 ) -> io::Result<()> {
+    run_with_config(events, commands, PlotConfig::default()).await
+}
+
+pub async fn run_with_config(
+    mut events: mpsc::Receiver<RuntimeEvent>,
+    commands: mpsc::Sender<UserCommand>,
+    plot_config: PlotConfig,
+) -> io::Result<()> {
     let mut terminal = ratatui::try_init()?;
-    let result = run_loop(&mut terminal, &mut events, &commands).await;
+    let result = run_loop(&mut terminal, &mut events, &commands, plot_config).await;
     ratatui::try_restore()?;
     result
 }
@@ -536,8 +774,9 @@ async fn run_loop(
     terminal: &mut ratatui::DefaultTerminal,
     events: &mut mpsc::Receiver<RuntimeEvent>,
     commands: &mpsc::Sender<UserCommand>,
+    plot_config: PlotConfig,
 ) -> io::Result<()> {
-    let mut app = App::default();
+    let mut app = App::with_plot_config(plot_config);
     let mut input = EventStream::new();
     let mut tick = tokio::time::interval(Duration::from_millis(50));
     loop {
@@ -598,6 +837,33 @@ fn searchable_entry(entry: &TraceEntry) -> String {
     .to_ascii_lowercase()
 }
 
+fn signal_summary(points: &[(f64, f64)]) -> (f64, f64, f64) {
+    let mut minimum = f64::INFINITY;
+    let mut maximum = f64::NEG_INFINITY;
+    let mut sum = 0.0;
+    for (_, value) in points {
+        minimum = minimum.min(*value);
+        maximum = maximum.max(*value);
+        sum += value;
+    }
+    let count = points.len().max(1) as f64;
+    (minimum, maximum, sum / count)
+}
+
+fn plot_bounds(mut minimum: f64, mut maximum: f64, autoscale: bool) -> (f64, f64) {
+    if !autoscale {
+        minimum = minimum.min(0.0);
+        maximum = maximum.max(0.0);
+    }
+    let span = maximum - minimum;
+    let padding = if span.abs() < f64::EPSILON {
+        minimum.abs().mul_add(0.05, 1.0)
+    } else {
+        span * 0.05
+    };
+    (minimum - padding, maximum + padding)
+}
+
 fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {
     let vertical = Layout::default()
         .direction(LayoutDirection::Vertical)
@@ -654,7 +920,7 @@ mod tests {
     #[test]
     fn edits_and_emits_a_send_request() {
         let mut app = App {
-            tab: 3,
+            tab: 4,
             ..App::default()
         };
         app.handle_key(key(KeyCode::Char('i')));
@@ -686,6 +952,7 @@ mod tests {
                 signals: vec![DecodedSignalView {
                     name: "Speed".to_owned(),
                     value: "12.3".to_owned(),
+                    numeric_value: 12.3,
                     unit: "km/h".to_owned(),
                 }],
             }),
@@ -694,5 +961,37 @@ mod tests {
             app.tab = tab;
             terminal.draw(|frame| app.render(frame)).unwrap();
         }
+    }
+
+    #[test]
+    fn retains_bounded_numeric_signal_history() {
+        let mut app = App::with_plot_config(PlotConfig {
+            history_samples: 2,
+            window: Duration::from_secs(5),
+            autoscale: true,
+        });
+        for (timestamp, value) in [(1, 1.0), (2, 2.0), (3, 3.0)] {
+            app.push_frame(
+                test_frame(timestamp),
+                Some(DecodedMessageView {
+                    name: "EngineData".to_owned(),
+                    signals: vec![DecodedSignalView {
+                        name: "Speed".to_owned(),
+                        value: value.to_string(),
+                        numeric_value: value,
+                        unit: "km/h".to_owned(),
+                    }],
+                }),
+            );
+        }
+        assert_eq!(app.signal_series.len(), 1);
+        assert_eq!(
+            app.signal_series[0]
+                .samples
+                .iter()
+                .map(|(_, value)| *value)
+                .collect::<Vec<_>>(),
+            [2.0, 3.0]
+        );
     }
 }

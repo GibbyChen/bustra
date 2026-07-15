@@ -368,6 +368,15 @@ pub struct TuiArgs {
     /// Record the session to a Bustra JSONL log.
     #[arg(short, long)]
     pub output: Option<PathBuf>,
+    /// Maximum samples retained per decoded signal.
+    #[arg(long, value_parser = parse_nonzero_usize)]
+    pub history_samples: Option<usize>,
+    /// Visible signal plot time window.
+    #[arg(long, value_parser = parse_duration)]
+    pub plot_window: Option<Duration>,
+    /// Autoscale plots (`false` keeps zero in view).
+    #[arg(long)]
+    pub autoscale: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -395,6 +404,15 @@ fn parse_sample_point(input: &str) -> Result<f64, String> {
         Ok(value)
     } else {
         Err("sample point must be a finite number between 0 and 1".to_owned())
+    }
+}
+
+fn parse_nonzero_usize(input: &str) -> Result<usize, String> {
+    let value = input.parse::<usize>().map_err(|error| error.to_string())?;
+    if value == 0 {
+        Err("value must be greater than zero".to_owned())
+    } else {
+        Ok(value)
     }
 }
 

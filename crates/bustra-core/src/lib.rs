@@ -11,8 +11,8 @@ pub mod statistics;
 
 pub use bus::{Bus, BusError, BusStatus};
 pub use config::{
-    ChannelConfig, ConfigError, ErrorFramePolicy, ProjectConfig, SocketConfig, load_project,
-    parse_project,
+    ChannelConfig, ConfigError, ErrorFramePolicy, ProjectConfig, SocketConfig, VisualizationConfig,
+    load_project, parse_project,
 };
 pub use controller::{
     BitTiming, BitTimingLimits, CapabilitySupport, ControllerChange, ControllerConfig,

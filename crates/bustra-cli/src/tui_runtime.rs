@@ -6,7 +6,9 @@ use bustra_core::{
 };
 use bustra_dbc::{Database, DecodedMessage};
 use bustra_socketcan::SocketCanBus;
-use bustra_tui::{DecodedMessageView, DecodedSignalView, RuntimeEvent, SendRequest, UserCommand};
+use bustra_tui::{
+    DecodedMessageView, DecodedSignalView, PlotConfig, RuntimeEvent, SendRequest, UserCommand,
+};
 use tokio::sync::mpsc;
 
 use crate::{args::TuiArgs, display};
@@ -17,6 +19,7 @@ struct ResolvedOptions {
     dbc: Option<PathBuf>,
     output: Option<PathBuf>,
     socket: SocketConfig,
+    plot: PlotConfig,
 }
 
 pub async fn run(args: TuiArgs) -> Result<()> {
@@ -62,7 +65,7 @@ pub async fn run(args: TuiArgs) -> Result<()> {
         .await
         .context("TUI event channel closed during startup")?;
 
-    let ui = bustra_tui::run(event_receiver, command_sender);
+    let ui = bustra_tui::run_with_config(event_receiver, command_sender, options.plot);
     tokio::pin!(ui);
     let mut dropped_events = 0_u64;
     let mut ui_finished = None;
@@ -154,6 +157,18 @@ fn resolve_options(args: TuiArgs) -> Result<ResolvedOptions> {
     let fd = args.fd || project_channel.is_some_and(|channel| channel.fd);
     let socket =
         project_channel.map_or_else(SocketConfig::default, |channel| channel.socket.clone());
+    let visualization = project
+        .as_ref()
+        .map_or_else(Default::default, |project| project.visualization.clone());
+    let plot = PlotConfig {
+        history_samples: args
+            .history_samples
+            .unwrap_or(visualization.history_samples),
+        window: args
+            .plot_window
+            .unwrap_or_else(|| std::time::Duration::from_secs(visualization.plot_window_seconds)),
+        autoscale: args.autoscale.unwrap_or(visualization.autoscale),
+    };
     let dbc = args.dbc.or_else(|| {
         project
             .as_ref()
@@ -174,6 +189,7 @@ fn resolve_options(args: TuiArgs) -> Result<ResolvedOptions> {
         dbc,
         output,
         socket,
+        plot,
     })
 }
 
@@ -226,6 +242,7 @@ fn convert_decoded(message: DecodedMessage) -> DecodedMessageView {
                     || format!("{}", signal.value),
                     |choice| format!("{choice} ({})", signal.value),
                 ),
+                numeric_value: signal.value,
                 unit: signal.unit,
             })
             .collect(),
@@ -275,6 +292,9 @@ mod tests {
                 fd: false,
                 dbc: None,
                 output: None,
+                history_samples: None,
+                plot_window: None,
+                autoscale: None,
             })
             .is_err()
         );
