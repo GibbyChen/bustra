@@ -58,6 +58,11 @@ pub enum RuntimeEvent {
         decoded: Option<DecodedMessageView>,
     },
     DecodeError(String),
+    Channel {
+        interface: String,
+        fd_socket: bool,
+        local_echo: bool,
+    },
     Status {
         dropped_events: u64,
         recording: bool,
@@ -134,6 +139,9 @@ struct App {
     dropped_events: u64,
     recording: bool,
     last_error: Option<String>,
+    target_interface: Option<String>,
+    fd_socket: bool,
+    local_echo: bool,
 }
 
 impl Default for App {
@@ -167,6 +175,9 @@ impl App {
             dropped_events: 0,
             recording: false,
             last_error: None,
+            target_interface: None,
+            fd_socket: false,
+            local_echo: true,
         }
     }
 
@@ -176,6 +187,15 @@ impl App {
             RuntimeEvent::DecodeError(error) => {
                 self.decode_errors += 1;
                 self.last_error = Some(error);
+            }
+            RuntimeEvent::Channel {
+                interface,
+                fd_socket,
+                local_echo,
+            } => {
+                self.target_interface = Some(interface);
+                self.fd_socket = fd_socket;
+                self.local_echo = local_echo;
             }
             RuntimeEvent::Status {
                 dropped_events,
@@ -689,6 +709,19 @@ impl App {
     fn render_send(&self, frame: &mut Frame<'_>, area: Rect) {
         let text = vec![
             Line::from(vec![
+                Span::styled("Target: ", Style::default().add_modifier(Modifier::BOLD)),
+                Span::raw(self.target_interface.as_deref().unwrap_or("unknown")),
+                Span::raw(format!(
+                    "    socket={} local-echo={}",
+                    if self.fd_socket {
+                        "CAN FD"
+                    } else {
+                        "Classical"
+                    },
+                    if self.local_echo { "on" } else { "off" }
+                )),
+            ]),
+            Line::from(vec![
                 Span::styled("ID:   ", Style::default().add_modifier(Modifier::BOLD)),
                 Span::raw(&self.send_id),
                 Span::raw("    (i to edit)"),
@@ -730,7 +763,14 @@ impl App {
     fn render_status(&self, frame: &mut Frame<'_>, area: Rect) {
         let error = self.last_error.as_deref().unwrap_or("none");
         let text = format!(
-            "Received:        {}\nTransmitted:     {}\nDropped events:  {}\nDecode errors:   {}\nRecording:       {}\nLast error:      {}",
+            "Interface:       {}\nSocket mode:     {}\nLocal echo:      {}\nReceived:        {}\nTransmitted:     {}\nDropped events:  {}\nDecode errors:   {}\nRecording:       {}\nLast error:      {}",
+            self.target_interface.as_deref().unwrap_or("unknown"),
+            if self.fd_socket {
+                "CAN FD"
+            } else {
+                "Classical"
+            },
+            if self.local_echo { "on" } else { "off" },
             self.rx,
             self.tx,
             self.dropped_events,
@@ -923,6 +963,19 @@ mod tests {
         assert_eq!(app.paused_trace.as_ref().unwrap().len(), 1);
         assert_eq!(app.trace.len(), 2);
         assert_eq!(app.statistics.snapshot()[0].1.count, 2);
+    }
+
+    #[test]
+    fn channel_event_exposes_actual_send_target() {
+        let mut app = App::default();
+        app.apply_runtime_event(RuntimeEvent::Channel {
+            interface: "vcan0".to_owned(),
+            fd_socket: false,
+            local_echo: true,
+        });
+        assert_eq!(app.target_interface.as_deref(), Some("vcan0"));
+        assert!(!app.fd_socket);
+        assert!(app.local_echo);
     }
 
     #[test]

@@ -154,6 +154,10 @@ bustra tui --project examples/project.yaml --history-samples 10000 --plot-window
 - `f`/`b`：在 Send 页切换 CAN FD/BRS；`s` 发送。
 - `?`：帮助；`q` 或 `Ctrl-C`：退出。
 
+Send 和 Status 页面会显示实际目标接口、socket 模式及 local echo 状态。
+`examples/project.yaml` 固定用于 `vcan0` 仿真；连接 PCAN 时请使用
+`examples/pcan-classic.yaml`，或通过 `--interface can0` 显式覆盖接口。
+
 ## YAML 工程
 
 [示例工程](examples/project.yaml)保存通道、DBC、过滤器、记录策略和周期帧。相对路径以工程文件所在目录为基准。显式命令行参数覆盖工程值：

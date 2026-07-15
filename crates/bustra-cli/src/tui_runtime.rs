@@ -27,14 +27,7 @@ pub async fn run(args: TuiArgs) -> Result<()> {
     let database = options.dbc.as_ref().map(Database::load).transpose()?;
     let mut receiver =
         SocketCanBus::open_with_config(&options.interface, options.fd, &options.socket)?;
-    let sender = SocketCanBus::open_with_config(
-        &options.interface,
-        options.fd,
-        &SocketConfig {
-            local_echo: false,
-            ..options.socket.clone()
-        },
-    )?;
+    let sender = SocketCanBus::open_with_config(&options.interface, options.fd, &options.socket)?;
     let mut recorder = options
         .output
         .as_ref()
@@ -57,6 +50,14 @@ pub async fn run(args: TuiArgs) -> Result<()> {
 
     let (event_sender, event_receiver) = mpsc::channel(2_048);
     let (command_sender, mut command_receiver) = mpsc::channel(32);
+    event_sender
+        .send(RuntimeEvent::Channel {
+            interface: options.interface.clone(),
+            fd_socket: options.fd,
+            local_echo: options.socket.local_echo,
+        })
+        .await
+        .context("TUI event channel closed during channel setup")?;
     event_sender
         .send(RuntimeEvent::Status {
             dropped_events: 0,
