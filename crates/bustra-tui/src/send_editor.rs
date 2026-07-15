@@ -6,6 +6,7 @@ use ratatui::{
     Frame,
     layout::{Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
+    text::Line,
     widgets::{Block, Borders, Clear, Paragraph, Row, Table, TableState, Wrap},
 };
 
@@ -406,7 +407,7 @@ impl SendEditor {
         let areas = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
-                Constraint::Length(3),
+                Constraint::Length(4),
                 Constraint::Percentage(38),
                 Constraint::Min(10),
             ])
@@ -423,22 +424,37 @@ impl SendEditor {
 
     fn render_target(&self, frame: &mut Frame<'_>, area: Rect, channel: Option<&ChannelView>) {
         let text = channel.map_or_else(
-            || "target=unknown driver=unknown link=unknown controller=unknown socket=unknown FD=unknown echo=unknown".to_owned(),
+            || {
+                vec![
+                    Line::from("target=unknown driver=unknown link=unknown controller=unknown"),
+                    Line::from("socket=unknown FD-capable=unknown mode=unknown echo=unknown"),
+                ]
+            },
             |channel| {
                 let capabilities = &channel.capabilities;
-                format!(
-                    "target={} driver={} link={} controller={} socket={} FD={} echo={}{}",
-                    capabilities.interface,
-                    capabilities.driver.as_deref().unwrap_or("unknown"),
-                    if capabilities.link_up { "UP" } else { "DOWN" },
-                    controller_state_label(capabilities.controller_state),
-                    if capabilities.fd_socket { "CAN FD" } else { "Classical" },
-                    on_off(capabilities.fd_mode_enabled),
-                    on_off(channel.local_echo),
-                    self.status
-                        .as_ref()
-                        .map_or_else(String::new, |status| format!(" | {status}")),
-                )
+                vec![
+                    Line::from(format!(
+                        "target={} driver={} link={} controller={}",
+                        capabilities.interface,
+                        capabilities.driver.as_deref().unwrap_or("unknown"),
+                        if capabilities.link_up { "UP" } else { "DOWN" },
+                        controller_state_label(capabilities.controller_state),
+                    )),
+                    Line::from(format!(
+                        "socket={} FD-capable={} mode={} echo={}{}",
+                        if capabilities.fd_socket {
+                            "CAN FD"
+                        } else {
+                            "Classical"
+                        },
+                        yes_no(capabilities.can_fd_capable),
+                        on_off(capabilities.fd_mode_enabled),
+                        on_off(channel.local_echo),
+                        self.status
+                            .as_ref()
+                            .map_or_else(String::new, |status| format!(" | {status}")),
+                    )),
+                ]
             },
         );
         frame.render_widget(

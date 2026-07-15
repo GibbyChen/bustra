@@ -564,7 +564,7 @@ impl App {
             |editor| format!("EDIT {editor:?}"),
         );
         let footer = format!(
-            " {mode} | Rx {} Tx {} | / search  Space pause  Tab view  ? help  q quit ",
+            " {mode} | Rx {} Tx {} | Tab view  ? help  q quit ",
             self.rx, self.tx
         );
         frame.render_widget(
