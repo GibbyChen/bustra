@@ -12,7 +12,7 @@ Bustra 是一个面向 Linux、无屏测试台架和自动化环境的 CAN/CAN F
 - JSONL v1 日志、离线过滤查看和变速回放。
 - 硬件内部、Socket receive-own、vcan、外部回显四类 loopback 测试路径。
 - YAML 工程配置，控制器和每个 socket 的行为独立配置。
-- Trace、Messages、Signals、Plots、Send、Controller、Status 七视图 TUI；DBC 数值信号实时折线图。
+- Trace、Messages、Signals、Plots、Send、Controller 六视图 TUI；DBC 数值信号实时折线图。
 
 ## 构建
 
@@ -157,13 +157,19 @@ bustra tui --project examples/project.yaml --history-samples 10000 --plot-window
   选中报文的周期任务。
 - Controller 页 `Up`/`Down` 选择属性，`Enter`/`e` 编辑，`Space` 切换布尔值，`a` 预览并
   确认 Apply，`r` 刷新，`x` 丢弃草稿。
-- `?`：帮助，仅显示 Global 和当前视图指令；`q` 或 `Ctrl-C`：退出。
+- `?`：帮助，仅显示 Global 和当前视图指令；`!`：查看最近 100 条错误；`q` 或
+  `Ctrl-C`：退出。
 
 Messages、Signals、Plots、Send 和 Controller 使用统一的当前行高亮；Trace 搜索和 Send
-属性输入框在编辑期间高亮。Status 没有可编辑内容，因此不显示焦点。
+属性输入框在编辑期间高亮。
 
-Send 和 Status 页面会显示实际目标接口、驱动、链路/控制器状态、socket 模式、FD 能力、
-FD controller mode 及 local echo 状态。Send 页支持多条报文及名称、ID、数据、Manual/
+Footer 全局显示 `LIVE`/`PAUSED` 和 Rx/Tx。记录启用时，末尾的 `Recording` 每 250 ms 在
+0 到 3 个点之间循环；发生 TUI 事件队列丢弃时，Footer 会动态高亮 `DROPPED` 并提示按
+`!` 查看错误日志。该计数表示 runtime 无法向 TUI 有界事件队列投递的事件数，不是
+SocketCAN 内核丢帧数，也不是控制器 TEC/REC。
+
+Send 页面会显示实际目标接口、驱动、链路/控制器状态、socket 模式、FD 能力、FD
+controller mode 及 local echo 状态。Send 页支持多条报文及名称、ID、数据、Manual/
 Periodic、CAN FD、BRS、周期、初始延时和次数属性；工程中当前通道已启用的 `periodic`
 条目会自动载入，但不会在打开 TUI 时自动发送。切换 CAN FD 属性前会检查设备能力、实际
 socket 和 controller FD mode；不满足条件时保持 Classical CAN 并直接显示原因。发送失败时
@@ -171,18 +177,21 @@ Send 页保留内核原始错误，并针对接口 DOWN、BUS-OFF 和 FD 配置�
 任务独立显示 Running/Completed/Stopped/Failed、发送次数和错过 deadline 数。
 
 Controller 页根据驱动报告的能力开放 nominal/data timing、终端电阻和 controller modes。
+顶部 Status 表集中显示 interface、driver、link、controller state、TEC 和 REC；驱动没有
+提供错误计数时 TEC/REC 显示 `unknown`。
 Apply 会展示 diff 和需要临时 DOWN 的字段，确认后应用设置并恢复目标链路状态；没有独立的
 Restart 操作，Apply 后若控制器仍为 BUS-OFF 会自动恢复。Apply 期间允许接收和绘图暂停。
 Controller 页不保留独立 Action 面板，操作错误通过可关闭弹窗完整显示，Apply 失败时保留
-草稿以便修正或重试。
+草稿以便修正或重试。全局错误日志同时保留 Dropped、DBC、runtime、Send 和 Controller
+错误，使用 `!`、`Enter` 或 `Esc` 关闭。
 修改真实接口需要 `CAP_NET_ADMIN`，TUI 不会自动调用 `sudo`。FD controller mode 与当前
 Socket 模式相互独立，修改 FD mode 后如需发送 FD 帧，仍须使用 `channel.fd: true` 重启 TUI。
 
 `examples/project.yaml` 固定用于 `vcan0` 仿真；连接 PCAN 时请使用
 `examples/pcan-classic.yaml`，或通过 `--interface can0` 显式覆盖接口。
 TUI 不会隐式修改真实控制器参数，使用 PCAN 工程前先执行
-`bustra link apply --project examples/pcan-classic.yaml`。该 Classic-only PCAN 上按 `f`
-会明确提示硬件不支持 CAN FD。
+`bustra link apply --project examples/pcan-classic.yaml`。旧版 `f` 快捷键已由 Send 属性编辑
+替代；在该 Classic-only PCAN 上选中 `can_fd` 后按 `Space`，会明确提示硬件不支持 CAN FD。
 
 ## YAML 工程
 
