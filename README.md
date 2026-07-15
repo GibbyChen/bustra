@@ -125,7 +125,11 @@ format=extended,kind=data
 bustra capture --interface vcan0 --output run.jsonl
 bustra inspect run.jsonl --filter 0x100
 bustra replay run.jsonl --interface vcan0 --speed 2
+bustra convert run.jsonl run.log --from jsonl --to candump
+bustra convert run.log imported.jsonl --from candump --to jsonl
 ```
+
+`convert` 流式支持 Classical CAN、CAN FD/BRS/ESI、标准/扩展 ID 和 RTR 的 can-utils `candump -L` 常用格式。
 
 安全起见，`replay` 默认只注入日志里原方向为 Tx 的帧。`capture` 产生的帧通常为 Rx，必须显式使用 `--direction any` 才会回放：
 
@@ -169,6 +173,21 @@ bustra restbus --project examples/project.yaml --duration 30s
 ```
 
 每个周期项支持 `name`、`channel`、`period_ms`、`initial_delay_ms`、`count`、`enabled` 和 `brs`。不设置 `count` 时持续运行到 duration 或 Ctrl-C。
+
+## 网关与故障注入
+
+`bridge` 是单向安全网关：source 与 destination 必须不同，可组合过滤、ID 重写、payload XOR/定点 patch、周期 drop、delay、duplicate 和输入速率限制。先 dry-run 检查规则：
+
+```bash
+bustra bridge --from vcan0 --to vcan1 --filter 0x123 \
+  --rewrite-id e:0x123 --xor-data "0F 00" --set-byte 1=0xAA \
+  --drop-every 10 --duplicate 1 --delay 5ms --max-rate 100 --dry-run
+
+bustra bridge --from vcan0 --to vcan1 --filter 0x123 \
+  --set-byte 0=0xFF --count 100 --json
+```
+
+默认不提供隐式双向转发；需要双向时应启动两条显式规则，并确保过滤器不会把已改写帧送回形成环。发送 socket 禁用 local echo，同接口转发会直接拒绝。
 
 ## 测试
 

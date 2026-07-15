@@ -35,12 +35,30 @@ pub enum Command {
     Restbus(RestbusArgs),
     /// Forward frames through a directional gateway with optional fault injection.
     Bridge(BridgeArgs),
+    /// Stream-convert Bustra JSONL and can-utils candump logs.
+    Convert(ConvertArgs),
     /// Inspect a Bustra JSONL log without a CAN interface.
     Inspect(InspectArgs),
     /// Replay frames from a Bustra JSONL log.
     Replay(ReplayArgs),
     /// Open the interactive terminal UI.
     Tui(TuiArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct ConvertArgs {
+    pub input: PathBuf,
+    pub output: PathBuf,
+    #[arg(long, value_enum)]
+    pub from: LogFormat,
+    #[arg(long, value_enum)]
+    pub to: LogFormat,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum LogFormat {
+    Jsonl,
+    Candump,
 }
 
 #[derive(Debug, Args)]

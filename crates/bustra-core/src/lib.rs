@@ -1,6 +1,7 @@
 //! Backend-independent domain types and services for Bustra.
 
 pub mod bus;
+pub mod candump;
 pub mod config;
 pub mod controller;
 pub mod filter;
@@ -11,6 +12,7 @@ pub mod scheduler;
 pub mod statistics;
 
 pub use bus::{Bus, BusError, BusStatus};
+pub use candump::{CandumpError, format_candump, parse_candump};
 pub use config::{
     ChannelConfig, ConfigError, ErrorFramePolicy, ProjectConfig, SocketConfig, VisualizationConfig,
     load_project, parse_project,

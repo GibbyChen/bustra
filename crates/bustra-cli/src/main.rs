@@ -4,6 +4,8 @@ mod tui_runtime;
 
 use std::{
     collections::{BTreeMap, HashMap},
+    fs::File,
+    io::{BufRead, BufReader, BufWriter, Write},
     path::PathBuf,
     process::ExitCode,
     time::{Duration, Instant, SystemTime},
@@ -11,15 +13,16 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use args::{
-    BridgeArgs, CaptureArgs, Cli, Command, InspectArgs, LinkArgs, LinkCommand, LinkSetArgs,
-    LinkState, LoopbackArgs, LoopbackCommand, LoopbackMode, LoopbackTestArgs, PeriodicArgs,
-    ReplayArgs, ReplayDirection, RestbusArgs, SendArgs,
+    BridgeArgs, CaptureArgs, Cli, Command, ConvertArgs, InspectArgs, LinkArgs, LinkCommand,
+    LinkSetArgs, LinkState, LogFormat, LoopbackArgs, LoopbackCommand, LoopbackMode,
+    LoopbackTestArgs, PeriodicArgs, ReplayArgs, ReplayDirection, RestbusArgs, SendArgs,
 };
 use bustra_core::{
     BitTiming, BitTimingLimits, Bus, CanFrame, CapabilitySupport, ChannelConfig, ControllerConfig,
     ControllerDiff, ControllerMode, ControllerSnapshot, Direction, FileLogWriter, FilterExpr,
     FilterSet, FrameKind, GatewayAction, GatewayEngine, GatewayMutation, LogReader, LogRecord,
-    PeriodicSchedule, ProjectConfig, SessionHeader, SocketConfig, load_project,
+    PeriodicSchedule, ProjectConfig, SessionHeader, SocketConfig, format_candump, load_project,
+    parse_candump,
 };
 use bustra_dbc::Database;
 use bustra_socketcan::{
@@ -49,10 +52,61 @@ async fn run(cli: Cli) -> Result<()> {
         Command::Periodic(args) => periodic(args).await,
         Command::Restbus(args) => restbus(args).await,
         Command::Bridge(args) => bridge(args).await,
+        Command::Convert(args) => convert(args),
         Command::Inspect(args) => inspect(args),
         Command::Replay(args) => replay(args).await,
         Command::Tui(args) => tui_runtime::run(args).await,
     }
+}
+
+fn convert(args: ConvertArgs) -> Result<()> {
+    if args.from == args.to {
+        bail!("--from and --to formats must differ");
+    }
+    let frames = match (args.from, args.to) {
+        (LogFormat::Jsonl, LogFormat::Candump) => {
+            let output = File::create(&args.output)
+                .with_context(|| format!("failed to create `{}`", args.output.display()))?;
+            let mut output = BufWriter::new(output);
+            let mut frames = 0_u64;
+            for record in LogReader::open(&args.input)? {
+                if let LogRecord::Frame(frame) = record? {
+                    writeln!(output, "{}", format_candump(&frame))?;
+                    frames = frames.saturating_add(1);
+                }
+            }
+            output.flush()?;
+            frames
+        }
+        (LogFormat::Candump, LogFormat::Jsonl) => {
+            let input = File::open(&args.input)
+                .with_context(|| format!("failed to open `{}`", args.input.display()))?;
+            let mut output = FileLogWriter::create(
+                &args.output,
+                SessionHeader::new(now_ns(), env!("CARGO_PKG_VERSION"), Vec::new(), Vec::new()),
+            )?;
+            let mut frames = 0_u64;
+            for (index, line) in BufReader::new(input).lines().enumerate() {
+                let line = line?;
+                if line.trim().is_empty() {
+                    continue;
+                }
+                let frame = parse_candump(&line)
+                    .with_context(|| format!("invalid candump record at line {}", index + 1))?;
+                output.write_frame(&frame)?;
+                frames = frames.saturating_add(1);
+            }
+            output.finish(0)?;
+            frames
+        }
+        _ => unreachable!("equal formats were rejected above"),
+    };
+    println!(
+        "converted {frames} frame(s): {} -> {}",
+        args.input.display(),
+        args.output.display()
+    );
+    Ok(())
 }
 
 async fn bridge(args: BridgeArgs) -> Result<()> {
