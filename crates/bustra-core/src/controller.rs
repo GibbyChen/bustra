@@ -174,9 +174,6 @@ impl ControllerConfig {
         if self.sjw == Some(0) || self.data_sjw == Some(0) {
             return Err("sjw and data_sjw must be greater than zero".to_owned());
         }
-        if self.termination_ohms == Some(0) {
-            return Err("termination_ohms must be greater than zero when specified".to_owned());
-        }
         if self.data_bitrate.is_some() && self.modes.get(&ControllerMode::Fd) == Some(&false) {
             return Err("data_bitrate conflicts with modes.fd=false".to_owned());
         }

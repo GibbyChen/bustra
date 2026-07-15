@@ -4,12 +4,14 @@ use std::{
 };
 
 use bustra_core::{
-    BitTiming, BitTimingLimits, CapabilitySupport, ControllerMode, ControllerModeStatus,
-    ControllerSnapshot, ControllerState, ErrorCounters,
+    BitTiming, BitTimingLimits, CapabilitySupport, ControllerConfig, ControllerDiff,
+    ControllerMode, ControllerModeStatus, ControllerSnapshot, ControllerState, ErrorCounters,
+    sample_point_to_permille,
 };
+use serde::Serialize;
 use socketcan::{
-    CanCtrlMode, CanInterface,
-    nl::{CanBitTiming, CanBitTimingConst, CanState, Mtu},
+    CanCtrlMode, CanInterface, InterfaceCanParams,
+    nl::{CanBitTiming, CanBitTimingConst, CanCtrlModes, CanState, Mtu},
 };
 use thiserror::Error;
 
@@ -19,11 +21,203 @@ pub enum ControllerError {
     Open { interface: String, reason: String },
     #[error("failed to query CAN interface `{interface}`: {reason}")]
     Query { interface: String, reason: String },
+    #[error("invalid controller configuration for `{interface}`: {reason}")]
+    InvalidConfig { interface: String, reason: String },
+    #[error("failed to configure CAN interface `{interface}`: {reason}")]
+    Configure { interface: String, reason: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ControllerApplyReport {
+    pub before: ControllerSnapshot,
+    pub diff: ControllerDiff,
+    pub after: ControllerSnapshot,
 }
 
 /// Queries one CAN netdevice without changing its state.
 pub fn controller_snapshot(interface: &str) -> Result<ControllerSnapshot, ControllerError> {
     controller_snapshot_in(interface, Path::new("/sys/class/net"))
+}
+
+/// Applies only explicitly configured values and preserves the original link state by default.
+pub fn apply_controller_config(
+    interface: &str,
+    desired: &ControllerConfig,
+) -> Result<ControllerApplyReport, ControllerError> {
+    desired
+        .validate()
+        .map_err(|reason| ControllerError::InvalidConfig {
+            interface: interface.to_owned(),
+            reason,
+        })?;
+    let before = controller_snapshot(interface)?;
+    let diff = ControllerDiff::between(&before, desired);
+    if diff.is_empty() {
+        return Ok(ControllerApplyReport {
+            after: before.clone(),
+            before,
+            diff,
+        });
+    }
+
+    let controller = CanInterface::open(interface).map_err(|error| ControllerError::Open {
+        interface: interface.to_owned(),
+        reason: error.to_string(),
+    })?;
+    let requires_down = diff.changes.iter().any(|change| change.requires_link_down);
+    if before.is_up && requires_down {
+        configure(interface, "bring link down", || controller.bring_down())?;
+    }
+
+    let params = build_params(interface, desired, &before)?;
+    if has_can_params(&params)
+        && let Err(error) = controller.set_can_params(&params)
+    {
+        if before.is_up {
+            let _ = controller.bring_up();
+        }
+        return Err(ControllerError::Configure {
+            interface: interface.to_owned(),
+            reason: format!("apply netlink CAN parameters: {error}"),
+        });
+    }
+
+    let final_up = desired.up.unwrap_or(before.is_up);
+    if final_up {
+        configure(interface, "bring link up", || controller.bring_up())?;
+    } else if !requires_down && before.is_up {
+        configure(interface, "bring link down", || controller.bring_down())?;
+    }
+    let after = controller_snapshot(interface)?;
+    Ok(ControllerApplyReport {
+        before,
+        diff,
+        after,
+    })
+}
+
+pub fn set_link_state(interface: &str, up: bool) -> Result<ControllerSnapshot, ControllerError> {
+    let controller = CanInterface::open(interface).map_err(|error| ControllerError::Open {
+        interface: interface.to_owned(),
+        reason: error.to_string(),
+    })?;
+    configure(
+        interface,
+        if up {
+            "bring link up"
+        } else {
+            "bring link down"
+        },
+        || {
+            if up {
+                controller.bring_up()
+            } else {
+                controller.bring_down()
+            }
+        },
+    )?;
+    controller_snapshot(interface)
+}
+
+pub fn restart_controller(interface: &str) -> Result<ControllerSnapshot, ControllerError> {
+    let controller = CanInterface::open(interface).map_err(|error| ControllerError::Open {
+        interface: interface.to_owned(),
+        reason: error.to_string(),
+    })?;
+    configure(interface, "restart bus-off controller", || {
+        controller.restart()
+    })?;
+    controller_snapshot(interface)
+}
+
+fn build_params(
+    interface: &str,
+    desired: &ControllerConfig,
+    current: &ControllerSnapshot,
+) -> Result<InterfaceCanParams, ControllerError> {
+    let mut params = InterfaceCanParams::default();
+    if desired.bitrate.is_some() || desired.sample_point.is_some() || desired.sjw.is_some() {
+        params.bit_timing = Some(build_timing(
+            interface,
+            "nominal",
+            desired.bitrate,
+            desired.sample_point,
+            desired.sjw,
+            current.bit_timing.as_ref(),
+        )?);
+    }
+    if desired.data_bitrate.is_some()
+        || desired.data_sample_point.is_some()
+        || desired.data_sjw.is_some()
+    {
+        if !current.can_fd_capable {
+            return Err(ControllerError::InvalidConfig {
+                interface: interface.to_owned(),
+                reason: "data bit timing requested for a Classical-CAN-only controller".to_owned(),
+            });
+        }
+        params.data_bit_timing = Some(build_timing(
+            interface,
+            "data",
+            desired.data_bitrate,
+            desired.data_sample_point,
+            desired.data_sjw,
+            current.data_bit_timing.as_ref(),
+        )?);
+    }
+    if !desired.modes.is_empty() {
+        let mut modes = CanCtrlModes::default();
+        for (mode, enabled) in &desired.modes {
+            modes.add(mode_to_socketcan(*mode), *enabled);
+        }
+        params.ctrl_mode = Some(modes);
+    }
+    params.restart_ms = desired.restart_ms;
+    params.termination = desired.termination_ohms;
+    Ok(params)
+}
+
+fn build_timing(
+    interface: &str,
+    label: &str,
+    bitrate: Option<u32>,
+    sample_point: Option<f64>,
+    sjw: Option<u32>,
+    current: Option<&BitTiming>,
+) -> Result<CanBitTiming, ControllerError> {
+    let bitrate = bitrate
+        .or_else(|| current.map(|timing| timing.bitrate))
+        .ok_or_else(|| ControllerError::InvalidConfig {
+            interface: interface.to_owned(),
+            reason: format!(
+                "{label} bitrate is required because the interface has no current timing"
+            ),
+        })?;
+    Ok(CanBitTiming {
+        bitrate,
+        sample_point: sample_point.map_or(0, sample_point_to_permille),
+        sjw: sjw.unwrap_or(0),
+        ..CanBitTiming::default()
+    })
+}
+
+fn has_can_params(params: &InterfaceCanParams) -> bool {
+    params.bit_timing.is_some()
+        || params.data_bit_timing.is_some()
+        || params.ctrl_mode.is_some()
+        || params.restart_ms.is_some()
+        || params.termination.is_some()
+}
+
+fn configure<E: std::fmt::Display>(
+    interface: &str,
+    action: &str,
+    operation: impl FnOnce() -> Result<(), E>,
+) -> Result<(), ControllerError> {
+    operation().map_err(|error| ControllerError::Configure {
+        interface: interface.to_owned(),
+        reason: format!("{action}: {error}"),
+    })
 }
 
 fn controller_snapshot_in(
@@ -234,5 +428,43 @@ mod tests {
             mode_support(ControllerMode::Loopback, false, false, false),
             CapabilitySupport::Unknown
         );
+    }
+
+    #[test]
+    fn builds_atomic_netlink_parameters() {
+        let current = ControllerSnapshot {
+            interface: "can0".to_owned(),
+            index: 1,
+            driver: None,
+            parent_bus: None,
+            parent_device: None,
+            is_virtual: false,
+            is_up: false,
+            mtu: Some(72),
+            state: ControllerState::Stopped,
+            clock_hz: None,
+            restart_ms: Some(0),
+            bit_timing: None,
+            bit_timing_limits: None,
+            data_bit_timing: None,
+            data_bit_timing_limits: None,
+            error_counters: None,
+            termination_ohms: None,
+            can_fd_capable: true,
+            modes: Vec::new(),
+        };
+        let config = ControllerConfig {
+            bitrate: Some(500_000),
+            sample_point: Some(0.875),
+            data_bitrate: Some(2_000_000),
+            modes: [(ControllerMode::Fd, true)].into_iter().collect(),
+            restart_ms: Some(100),
+            ..ControllerConfig::default()
+        };
+        let params = build_params("can0", &config, &current).unwrap();
+        assert_eq!(params.bit_timing.unwrap().sample_point, 875);
+        assert_eq!(params.data_bit_timing.unwrap().bitrate, 2_000_000);
+        assert_eq!(params.restart_ms, Some(100));
+        assert!(params.ctrl_mode.unwrap().has_mode(CanCtrlMode::Fd));
     }
 }

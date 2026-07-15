@@ -3,7 +3,7 @@ mod display;
 mod tui_runtime;
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     path::PathBuf,
     process::ExitCode,
     time::{Duration, Instant, SystemTime},
@@ -11,16 +11,20 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use args::{
-    CaptureArgs, Cli, Command, InspectArgs, LinkArgs, LinkCommand, PeriodicArgs, ReplayArgs,
-    ReplayDirection, SendArgs,
+    CaptureArgs, Cli, Command, InspectArgs, LinkArgs, LinkCommand, LinkSetArgs, LinkState,
+    PeriodicArgs, ReplayArgs, ReplayDirection, SendArgs,
 };
 use bustra_core::{
-    BitTiming, BitTimingLimits, Bus, CanFrame, CapabilitySupport, ControllerDiff,
-    ControllerSnapshot, Direction, FileLogWriter, FilterExpr, FilterSet, FrameKind, LogReader,
-    LogRecord, PeriodicSchedule, ProjectConfig, SessionHeader, load_project,
+    BitTiming, BitTimingLimits, Bus, CanFrame, CapabilitySupport, ChannelConfig, ControllerConfig,
+    ControllerDiff, ControllerMode, ControllerSnapshot, Direction, FileLogWriter, FilterExpr,
+    FilterSet, FrameKind, LogReader, LogRecord, PeriodicSchedule, ProjectConfig, SessionHeader,
+    load_project,
 };
 use bustra_dbc::Database;
-use bustra_socketcan::{SocketCanBus, available_interfaces, controller_snapshot};
+use bustra_socketcan::{
+    SocketCanBus, apply_controller_config, available_interfaces, controller_snapshot,
+    restart_controller, set_link_state,
+};
 use clap::Parser;
 
 #[tokio::main]
@@ -97,43 +101,157 @@ fn link(args: LinkArgs) -> Result<()> {
             json,
         } => {
             let project = load_project(&project)?;
-            let channel = channel
-                .as_deref()
-                .map_or_else(
-                    || project.channels.first(),
-                    |name| {
-                        project
-                            .channels
-                            .iter()
-                            .find(|candidate| candidate.name == name)
-                    },
-                )
-                .with_context(|| "project has no matching channel")?;
+            let channel = project_channel(&project, channel.as_deref())?;
             let interface = interface.as_deref().unwrap_or(&channel.interface);
             let snapshot = controller_snapshot(interface)?;
             let diff = ControllerDiff::between(&snapshot, &channel.controller);
-            if json {
-                println!("{}", serde_json::to_string_pretty(&diff)?);
-            } else if diff.is_empty() {
-                println!("{interface}: controller configuration already matches");
-            } else {
-                println!("FIELD\tCURRENT\tDESIRED\tLINK-DOWN");
-                for change in diff.changes {
-                    println!(
-                        "{}\t{}\t{}\t{}",
-                        change.field,
-                        change.current.as_deref().unwrap_or("unset"),
-                        change.desired,
-                        yes_no(change.requires_link_down)
-                    );
-                }
-                for warning in diff.warnings {
-                    eprintln!("warning: {warning}");
-                }
-            }
+            print_controller_diff(interface, &diff, json)?;
             Ok(())
         }
+        LinkCommand::Apply {
+            project,
+            channel,
+            interface,
+            dry_run,
+            json,
+        } => {
+            let project = load_project(&project)?;
+            let channel = project_channel(&project, channel.as_deref())?;
+            let interface = interface.as_deref().unwrap_or(&channel.interface);
+            apply_or_diff(interface, &channel.controller, dry_run, json)
+        }
+        LinkCommand::Set(args) => set_link(args),
+        LinkCommand::Up { interface } => {
+            let snapshot = set_link_state(&interface, true)?;
+            print_controller(&snapshot, false)
+        }
+        LinkCommand::Down { interface } => {
+            let snapshot = set_link_state(&interface, false)?;
+            print_controller(&snapshot, false)
+        }
+        LinkCommand::Restart { interface } => {
+            let snapshot = restart_controller(&interface)?;
+            print_controller(&snapshot, false)
+        }
     }
+}
+
+fn project_channel<'a>(
+    project: &'a ProjectConfig,
+    name: Option<&str>,
+) -> Result<&'a ChannelConfig> {
+    name.map_or_else(
+        || project.channels.first(),
+        |name| {
+            project
+                .channels
+                .iter()
+                .find(|candidate| candidate.name == name)
+        },
+    )
+    .with_context(|| "project has no matching channel")
+}
+
+fn set_link(args: LinkSetArgs) -> Result<()> {
+    let mut modes = BTreeMap::new();
+    insert_mode(&mut modes, ControllerMode::Loopback, args.loopback);
+    insert_mode(&mut modes, ControllerMode::ListenOnly, args.listen_only);
+    insert_mode(
+        &mut modes,
+        ControllerMode::TripleSampling,
+        args.triple_sampling,
+    );
+    insert_mode(&mut modes, ControllerMode::OneShot, args.one_shot);
+    insert_mode(
+        &mut modes,
+        ControllerMode::BerrReporting,
+        args.berr_reporting,
+    );
+    insert_mode(&mut modes, ControllerMode::Fd, args.fd);
+    insert_mode(&mut modes, ControllerMode::PresumeAck, args.presume_ack);
+    insert_mode(&mut modes, ControllerMode::FdNonIso, args.fd_non_iso);
+    insert_mode(&mut modes, ControllerMode::CcLen8Dlc, args.cc_len8_dlc);
+    let config = ControllerConfig {
+        bitrate: args.bitrate,
+        sample_point: args.sample_point,
+        sjw: args.sjw,
+        data_bitrate: args.data_bitrate,
+        data_sample_point: args.data_sample_point,
+        data_sjw: args.data_sjw,
+        restart_ms: args.restart_ms,
+        termination_ohms: args.termination_ohms,
+        modes,
+        up: match args.state {
+            Some(LinkState::Up) => Some(true),
+            Some(LinkState::Down) => Some(false),
+            Some(LinkState::Preserve) | None => None,
+        },
+    };
+    if config.is_empty() {
+        bail!("link set requires at least one setting");
+    }
+    apply_or_diff(&args.interface, &config, args.dry_run, args.json)
+}
+
+fn insert_mode(
+    modes: &mut BTreeMap<ControllerMode, bool>,
+    mode: ControllerMode,
+    value: Option<bool>,
+) {
+    if let Some(value) = value {
+        modes.insert(mode, value);
+    }
+}
+
+fn apply_or_diff(
+    interface: &str,
+    config: &ControllerConfig,
+    dry_run: bool,
+    json: bool,
+) -> Result<()> {
+    config.validate().map_err(anyhow::Error::msg)?;
+    if dry_run {
+        let snapshot = controller_snapshot(interface)?;
+        let diff = ControllerDiff::between(&snapshot, config);
+        return print_controller_diff(interface, &diff, json);
+    }
+    let report = apply_controller_config(interface, config)?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!(
+            "applied {} change(s) to {interface}",
+            report.diff.changes.len()
+        );
+        for warning in &report.diff.warnings {
+            eprintln!("warning: {warning}");
+        }
+        print_controller(&report.after, false)?;
+    }
+    Ok(())
+}
+
+fn print_controller_diff(interface: &str, diff: &ControllerDiff, json: bool) -> Result<()> {
+    if json {
+        println!("{}", serde_json::to_string_pretty(diff)?);
+    } else if diff.is_empty() {
+        println!("{interface}: controller configuration already matches");
+    } else {
+        println!("FIELD\tCURRENT\tDESIRED\tLINK-DOWN");
+        for change in &diff.changes {
+            println!(
+                "{}\t{}\t{}\t{}",
+                change.field,
+                change.current.as_deref().unwrap_or("unset"),
+                change.desired,
+                yes_no(change.requires_link_down)
+            );
+        }
+        for warning in &diff.warnings {
+            eprintln!("warning: {warning}");
+        }
+    }
+    Ok(())
 }
 
 fn print_controller(snapshot: &ControllerSnapshot, json: bool) -> Result<()> {

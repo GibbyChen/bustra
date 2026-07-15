@@ -76,6 +76,91 @@ pub enum LinkCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Apply one project channel after printing its configuration diff.
+    Apply {
+        /// YAML project file containing the desired controller settings.
+        #[arg(short, long)]
+        project: PathBuf,
+        /// Project channel name; defaults to the first channel.
+        #[arg(long)]
+        channel: Option<String>,
+        /// SocketCAN interface override.
+        #[arg(short, long)]
+        interface: Option<String>,
+        /// Show the diff without changing the interface.
+        #[arg(long)]
+        dry_run: bool,
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Set explicitly supplied controller values; unspecified values are preserved.
+    Set(LinkSetArgs),
+    /// Bring a CAN interface up.
+    Up { interface: String },
+    /// Bring a CAN interface down.
+    Down { interface: String },
+    /// Manually restart a controller currently in bus-off state.
+    Restart { interface: String },
+}
+
+#[derive(Debug, Args)]
+pub struct LinkSetArgs {
+    /// SocketCAN interface, for example can0.
+    pub interface: String,
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..=1_000_000))]
+    pub bitrate: Option<u32>,
+    #[arg(long, value_parser = parse_sample_point)]
+    pub sample_point: Option<f64>,
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+    pub sjw: Option<u32>,
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..=8_000_000))]
+    pub data_bitrate: Option<u32>,
+    #[arg(long, value_parser = parse_sample_point)]
+    pub data_sample_point: Option<f64>,
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+    pub data_sjw: Option<u32>,
+    /// Automatic bus-off restart delay in milliseconds; zero disables it.
+    #[arg(long)]
+    pub restart_ms: Option<u32>,
+    /// Controller termination in ohms; zero disables configurable termination.
+    #[arg(long)]
+    pub termination_ohms: Option<u16>,
+    /// Hardware/internal controller loopback.
+    #[arg(long)]
+    pub loopback: Option<bool>,
+    #[arg(long)]
+    pub listen_only: Option<bool>,
+    #[arg(long)]
+    pub triple_sampling: Option<bool>,
+    #[arg(long)]
+    pub one_shot: Option<bool>,
+    #[arg(long)]
+    pub berr_reporting: Option<bool>,
+    #[arg(long)]
+    pub fd: Option<bool>,
+    #[arg(long)]
+    pub presume_ack: Option<bool>,
+    #[arg(long)]
+    pub fd_non_iso: Option<bool>,
+    #[arg(long)]
+    pub cc_len8_dlc: Option<bool>,
+    /// Desired final link state.
+    #[arg(long, value_enum)]
+    pub state: Option<LinkState>,
+    /// Show the diff without changing the interface.
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Emit machine-readable JSON.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum LinkState {
+    Up,
+    Down,
+    Preserve,
 }
 
 #[derive(Debug, Args)]
@@ -247,6 +332,15 @@ fn parse_speed(input: &str) -> Result<f64, String> {
     }
 }
 
+fn parse_sample_point(input: &str) -> Result<f64, String> {
+    let value = input.parse::<f64>().map_err(|error| error.to_string())?;
+    if value.is_finite() && value > 0.0 && value < 1.0 {
+        Ok(value)
+    } else {
+        Err("sample point must be a finite number between 0 and 1".to_owned())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -324,6 +418,36 @@ mod tests {
         };
         assert_eq!(interface, "can0");
         assert!(json);
+    }
+
+    #[test]
+    fn parses_configurable_link_set() {
+        let cli = Cli::try_parse_from([
+            "bustra",
+            "link",
+            "set",
+            "can0",
+            "--bitrate",
+            "500000",
+            "--sample-point",
+            "0.875",
+            "--loopback",
+            "true",
+            "--state",
+            "up",
+            "--dry-run",
+        ])
+        .unwrap();
+        let Command::Link(LinkArgs {
+            command: LinkCommand::Set(args),
+        }) = cli.command
+        else {
+            panic!("expected link set command");
+        };
+        assert_eq!(args.bitrate, Some(500_000));
+        assert_eq!(args.loopback, Some(true));
+        assert_eq!(args.state, Some(LinkState::Up));
+        assert!(args.dry_run);
     }
 
     #[test]

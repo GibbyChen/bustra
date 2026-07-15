@@ -2,7 +2,10 @@
 
 pub mod controller;
 
-pub use controller::{ControllerError, controller_snapshot};
+pub use controller::{
+    ControllerApplyReport, ControllerError, apply_controller_config, controller_snapshot,
+    restart_controller, set_link_state,
+};
 
 use std::{
     fs, io,
