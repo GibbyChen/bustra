@@ -12,7 +12,7 @@ Bustra 是一个面向 Linux、无屏测试台架和自动化环境的 CAN/CAN F
 - JSONL v1 日志、离线过滤查看和变速回放。
 - 硬件内部、Socket receive-own、vcan、外部回显四类 loopback 测试路径。
 - YAML 工程配置，控制器和每个 socket 的行为独立配置。
-- Trace、Messages、Signals、Plots、Send、Status 六视图 TUI；DBC 数值信号实时折线图。
+- Trace、Messages、Signals、Plots、Send、Controller、Status 七视图 TUI；DBC 数值信号实时折线图。
 
 ## 构建
 
@@ -151,20 +151,24 @@ bustra tui --project examples/project.yaml --history-samples 10000 --plot-window
 - `Space`：暂停/恢复 Trace 呈现，后台统计和记录不会暂停。
 - Messages、Signals 页使用 `Up`/`Down` 选择并高亮当前行。
 - Plots 页 `Up`/`Down` 选信号，`+`/`-` 调整时间窗，`a` 切换 autoscale/包含零点。
-- `i`/`d`：在 Send 页编辑 ID/数据。
-- `f`/`b`：在 Send 页切换 CAN FD/BRS；`s` 发送。
+- Send 页 `Left`/`Right` 切换 Messages/Properties，`Up`/`Down` 选择行，`Enter`/`e`
+  编辑属性，`Space` 切换 Manual/Periodic、CAN FD 或 BRS。
+- Send 页 `n` 新增、`c` 复制、`Delete`/`x` 删除报文；`s` 单次发送，`p` 启动或停止
+  选中报文的周期任务。
 - Controller 页 `Up`/`Down` 选择属性，`Enter`/`e` 编辑，`Space` 切换布尔值，`a` 预览并
   确认 Apply，`r` 刷新，`x` 丢弃草稿。
 - `?`：帮助，仅显示 Global 和当前视图指令；`q` 或 `Ctrl-C`：退出。
 
-Messages、Signals、Plots 和 Controller 使用统一的当前行高亮；Trace 搜索和 Send 的 ID/Data
-字段仅在编辑期间高亮。Status 没有可编辑内容，因此不显示焦点。
+Messages、Signals、Plots、Send 和 Controller 使用统一的当前行高亮；Trace 搜索和 Send
+属性输入框在编辑期间高亮。Status 没有可编辑内容，因此不显示焦点。
 
 Send 和 Status 页面会显示实际目标接口、驱动、链路/控制器状态、socket 模式、FD 能力、
-FD controller mode 及 local echo 状态。Send 页按 `f` 切换到 FD 前会检查设备能力、实际
+FD controller mode 及 local echo 状态。Send 页支持多条报文及名称、ID、数据、Manual/
+Periodic、CAN FD、BRS、周期、初始延时和次数属性；工程中当前通道已启用的 `periodic`
+条目会自动载入，但不会在打开 TUI 时自动发送。切换 CAN FD 属性前会检查设备能力、实际
 socket 和 controller FD mode；不满足条件时保持 Classical CAN 并直接显示原因。发送失败时
-Send 页保留内核原始错误，并针对接口 DOWN、BUS-OFF 和 FD 配置不匹配给出诊断提示；发送
-前已能确认的阻塞状态由 Core 校验直接拒绝，不再调用无效的 SocketCAN send。
+Send 页保留内核原始错误，并针对接口 DOWN、BUS-OFF 和 FD 配置不匹配给出诊断提示；各周期
+任务独立显示 Running/Completed/Stopped/Failed、发送次数和错过 deadline 数。
 
 Controller 页根据驱动报告的能力开放 nominal/data timing、终端电阻和 controller modes。
 Apply 会展示 diff 和需要临时 DOWN 的字段，确认后应用设置并恢复目标链路状态；没有独立的

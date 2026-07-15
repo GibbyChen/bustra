@@ -1,6 +1,7 @@
 //! Terminal user interface for Bustra.
 
 mod controller_editor;
+mod send_editor;
 
 use std::{collections::VecDeque, io, time::Duration};
 
@@ -24,6 +25,11 @@ use ratatui::{
 use tokio::sync::mpsc;
 
 use controller_editor::{ControllerAction, ControllerEditor, ControllerKeyResult};
+pub use send_editor::{
+    PeriodicSendRequest, SendMessageConfig, SendMode, SendRequest, SendTaskState,
+    SendTaskStatusView,
+};
+use send_editor::{SendAction, SendEditor, SendKeyResult};
 
 const TRACE_CAPACITY: usize = 2_000;
 const TRACE_TAB: usize = 0;
@@ -51,7 +57,7 @@ fn help_text(tab: usize) -> String {
             "  Up / Down    Select signal\n  + / -        Change time window\n  a            Toggle autoscale/include-zero"
         }
         SEND_TAB => {
-            "  i / d        Edit CAN ID / data\n  f / b        Toggle CAN FD / BRS\n  s            Send frame"
+            "  Left/Right   Focus Messages/Properties\n  Up/Down      Select row/property\n  n / c        Add/clone message\n  Delete / x   Delete message\n  Enter / e    Edit property\n  Space        Toggle property\n  s            Send selected once\n  p            Start/stop periodic"
         }
         CONTROLLER_TAB => {
             "  Up / Down    Select property\n  Enter / e    Edit value\n  Space        Toggle boolean\n  a            Preview/apply\n  r / x        Refresh/discard draft"
@@ -118,6 +124,7 @@ pub struct ChannelView {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SendFailureView {
+    pub entry_id: Option<u64>,
     pub error: Option<String>,
     pub constraints: Vec<ChannelConstraint>,
 }
@@ -136,6 +143,8 @@ pub enum RuntimeEvent {
     },
     Error(String),
     SendError(SendFailureView),
+    SendSucceeded(u64),
+    SendTaskStatus(SendTaskStatusView),
     ControllerSnapshot(ControllerSnapshot),
     ControllerApplied {
         snapshot: ControllerSnapshot,
@@ -145,17 +154,11 @@ pub enum RuntimeEvent {
     ControllerError(String),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SendRequest {
-    pub id: String,
-    pub data: String,
-    pub is_fd: bool,
-    pub bit_rate_switch: bool,
-}
-
 #[derive(Debug, Clone, PartialEq)]
 pub enum UserCommand {
     Send(SendRequest),
+    PeriodicStart(PeriodicSendRequest),
+    PeriodicStop(u64),
     ControllerRefresh,
     ControllerApply(ControllerConfig),
     Quit,
@@ -189,8 +192,6 @@ impl SignalSeries {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Editor {
     Search,
-    SendId,
-    SendData,
 }
 
 struct App {
@@ -206,10 +207,6 @@ struct App {
     plot_config: PlotConfig,
     editor: Option<Editor>,
     search: String,
-    send_id: String,
-    send_data: String,
-    send_fd: bool,
-    send_brs: bool,
     show_help: bool,
     rx: u64,
     tx: u64,
@@ -219,17 +216,23 @@ struct App {
     last_error: Option<String>,
     channel: Option<ChannelView>,
     last_send_error: Option<String>,
+    send_editor: SendEditor,
     controller_editor: ControllerEditor,
 }
 
 impl Default for App {
     fn default() -> Self {
-        Self::with_plot_config(PlotConfig::default())
+        Self::with_config(PlotConfig::default(), Vec::new())
     }
 }
 
 impl App {
+    #[cfg(test)]
     fn with_plot_config(plot_config: PlotConfig) -> Self {
+        Self::with_config(plot_config, Vec::new())
+    }
+
+    fn with_config(plot_config: PlotConfig, send_messages: Vec<SendMessageConfig>) -> Self {
         Self {
             tab: 0,
             trace: VecDeque::with_capacity(TRACE_CAPACITY),
@@ -243,10 +246,6 @@ impl App {
             plot_config,
             editor: None,
             search: String::new(),
-            send_id: "0x123".to_owned(),
-            send_data: String::new(),
-            send_fd: false,
-            send_brs: false,
             show_help: false,
             rx: 0,
             tx: 0,
@@ -256,6 +255,7 @@ impl App {
             last_error: None,
             channel: None,
             last_send_error: None,
+            send_editor: SendEditor::new(send_messages),
             controller_editor: ControllerEditor::default(),
         }
     }
@@ -278,8 +278,21 @@ impl App {
             RuntimeEvent::Error(error) => self.last_error = Some(error),
             RuntimeEvent::SendError(failure) => {
                 let error = format_send_failure(&failure, self.channel.as_ref());
+                self.send_editor
+                    .operation_error(failure.entry_id, error.clone());
                 self.last_send_error = Some(error.clone());
                 self.last_error = Some(error);
+            }
+            RuntimeEvent::SendSucceeded(entry_id) => {
+                self.send_editor.sent_once(entry_id);
+                self.last_send_error = None;
+            }
+            RuntimeEvent::SendTaskStatus(status) => {
+                if let Some(error) = &status.error {
+                    self.last_send_error = Some(error.clone());
+                    self.last_error = Some(error.clone());
+                }
+                self.send_editor.apply_task_status(status);
             }
             RuntimeEvent::ControllerSnapshot(snapshot) => {
                 self.controller_editor.set_snapshot(snapshot);
@@ -390,6 +403,10 @@ impl App {
             let result = self.controller_editor.handle_key(key.code);
             return controller_command(result);
         }
+        if self.tab == SEND_TAB && self.send_editor.has_modal() {
+            let result = self.send_editor.handle_key(key.code, self.channel.as_ref());
+            return send_command(result);
+        }
         match key.code {
             KeyCode::Tab => {
                 self.tab = (self.tab + 1) % TABS.len();
@@ -409,6 +426,9 @@ impl App {
             }
             key if self.tab == CONTROLLER_TAB => {
                 controller_command(self.controller_editor.handle_key(key))
+            }
+            key if self.tab == SEND_TAB => {
+                send_command(self.send_editor.handle_key(key, self.channel.as_ref()))
             }
             KeyCode::Char(' ') => {
                 if self.paused_trace.is_some() {
@@ -480,38 +500,6 @@ impl App {
                 self.plot_config.autoscale = !self.plot_config.autoscale;
                 None
             }
-            KeyCode::Char('i') if self.tab == SEND_TAB => {
-                self.editor = Some(Editor::SendId);
-                None
-            }
-            KeyCode::Char('d') if self.tab == SEND_TAB => {
-                self.editor = Some(Editor::SendData);
-                None
-            }
-            KeyCode::Char('f') if self.tab == SEND_TAB => {
-                if self.send_fd {
-                    self.send_fd = false;
-                    self.send_brs = false;
-                    self.last_send_error = None;
-                } else if let Some(error) = self.fd_enable_error() {
-                    self.last_send_error = Some(error.clone());
-                    self.last_error = Some(error);
-                } else {
-                    self.send_fd = true;
-                    self.last_send_error = None;
-                }
-                None
-            }
-            KeyCode::Char('b') if self.tab == SEND_TAB && self.send_fd => {
-                self.send_brs = !self.send_brs;
-                None
-            }
-            KeyCode::Char('s') if self.tab == SEND_TAB => Some(UserCommand::Send(SendRequest {
-                id: self.send_id.clone(),
-                data: self.send_data.clone(),
-                is_fd: self.send_fd,
-                bit_rate_switch: self.send_brs,
-            })),
             _ => None,
         }
     }
@@ -531,23 +519,7 @@ impl App {
     fn editor_value_mut(&mut self, editor: Editor) -> &mut String {
         match editor {
             Editor::Search => &mut self.search,
-            Editor::SendId => &mut self.send_id,
-            Editor::SendData => &mut self.send_data,
         }
-    }
-
-    fn fd_enable_error(&self) -> Option<String> {
-        let Some(channel) = &self.channel else {
-            return Some(
-                "CAN FD capability is unavailable for the current channel; wait for controller inspection to complete"
-                    .to_owned(),
-            );
-        };
-        channel
-            .capabilities
-            .validate_fd()
-            .err()
-            .map(|constraint| format_channel_constraint(constraint, &channel.capabilities))
     }
 
     fn render(&self, frame: &mut Frame<'_>) {
@@ -877,102 +849,7 @@ impl App {
     }
 
     fn render_send(&self, frame: &mut Frame<'_>, area: Rect) {
-        let (interface, driver, link, state, socket, fd_capable, fd_mode, local_echo) =
-            self.channel.as_ref().map_or(
-                (
-                    "unknown",
-                    "unknown",
-                    "unknown",
-                    "unknown".to_owned(),
-                    "unknown",
-                    "unknown",
-                    "unknown",
-                    "unknown",
-                ),
-                |channel| {
-                    let capabilities = &channel.capabilities;
-                    (
-                        capabilities.interface.as_str(),
-                        capabilities.driver.as_deref().unwrap_or("unknown"),
-                        if capabilities.link_up { "UP" } else { "DOWN" },
-                        controller_state_label(capabilities.controller_state).to_owned(),
-                        if capabilities.fd_socket {
-                            "CAN FD"
-                        } else {
-                            "Classical"
-                        },
-                        yes_no(capabilities.can_fd_capable),
-                        on_off(capabilities.fd_mode_enabled),
-                        on_off(channel.local_echo),
-                    )
-                },
-            );
-        let mut text = vec![
-            Line::from(vec![
-                Span::styled("Target: ", Style::default().add_modifier(Modifier::BOLD)),
-                Span::raw(format!(
-                    "{interface} driver={driver} link={link} state={state}"
-                )),
-            ]),
-            Line::from(format!(
-                "Socket: {socket}    FD capable={fd_capable} mode={fd_mode} local-echo={local_echo}"
-            )),
-            Line::from(vec![
-                Span::styled("ID:   ", Style::default().add_modifier(Modifier::BOLD)),
-                Span::raw(&self.send_id),
-                Span::raw("    (i to edit)"),
-            ])
-            .style(if self.editor == Some(Editor::SendId) {
-                editing_style()
-            } else {
-                Style::default()
-            }),
-            Line::from(vec![
-                Span::styled("Data: ", Style::default().add_modifier(Modifier::BOLD)),
-                Span::raw(if self.send_data.is_empty() {
-                    "<empty>"
-                } else {
-                    &self.send_data
-                }),
-                Span::raw("    (d to edit)"),
-            ])
-            .style(if self.editor == Some(Editor::SendData) {
-                editing_style()
-            } else {
-                Style::default()
-            }),
-            Line::from(format!(
-                "Mode: {}{}    (f toggles FD, b toggles BRS)",
-                if self.send_fd {
-                    "CAN FD"
-                } else {
-                    "Classical CAN"
-                },
-                if self.send_brs { " + BRS" } else { "" }
-            )),
-        ];
-        if let Some(error) = &self.last_send_error {
-            text.push(Line::from(""));
-            text.push(Line::styled(
-                format!("Send error: {error}"),
-                Style::default().fg(Color::Red),
-            ));
-        }
-        text.extend([
-            Line::from(""),
-            Line::styled(
-                "Press s to send",
-                Style::default()
-                    .fg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD),
-            ),
-        ]);
-        frame.render_widget(
-            Paragraph::new(text)
-                .block(Block::default().borders(Borders::ALL).title(" Send "))
-                .wrap(Wrap { trim: false }),
-            area,
-        );
+        self.send_editor.render(frame, area, self.channel.as_ref());
     }
 
     fn render_status(&self, frame: &mut Frame<'_>, area: Rect) {
@@ -1032,6 +909,19 @@ fn controller_command(result: ControllerKeyResult) -> Option<UserCommand> {
         }
         ControllerKeyResult::Action(ControllerAction::Apply(config)) => {
             Some(UserCommand::ControllerApply(config))
+        }
+    }
+}
+
+fn send_command(result: SendKeyResult) -> Option<UserCommand> {
+    match result {
+        SendKeyResult::Ignored | SendKeyResult::Handled => None,
+        SendKeyResult::Action(SendAction::Send(request)) => Some(UserCommand::Send(request)),
+        SendKeyResult::Action(SendAction::Start(request)) => {
+            Some(UserCommand::PeriodicStart(request))
+        }
+        SendKeyResult::Action(SendAction::Stop(entry_id)) => {
+            Some(UserCommand::PeriodicStop(entry_id))
         }
     }
 }
@@ -1116,12 +1006,28 @@ pub async fn run(
 }
 
 pub async fn run_with_config(
-    mut events: mpsc::Receiver<RuntimeEvent>,
+    events: mpsc::Receiver<RuntimeEvent>,
     commands: mpsc::Sender<UserCommand>,
     plot_config: PlotConfig,
 ) -> io::Result<()> {
+    run_with_send_config(events, commands, plot_config, Vec::new()).await
+}
+
+pub async fn run_with_send_config(
+    mut events: mpsc::Receiver<RuntimeEvent>,
+    commands: mpsc::Sender<UserCommand>,
+    plot_config: PlotConfig,
+    send_messages: Vec<SendMessageConfig>,
+) -> io::Result<()> {
     let mut terminal = ratatui::try_init()?;
-    let result = run_loop(&mut terminal, &mut events, &commands, plot_config).await;
+    let result = run_loop(
+        &mut terminal,
+        &mut events,
+        &commands,
+        plot_config,
+        send_messages,
+    )
+    .await;
     ratatui::try_restore()?;
     result
 }
@@ -1131,8 +1037,9 @@ async fn run_loop(
     events: &mut mpsc::Receiver<RuntimeEvent>,
     commands: &mpsc::Sender<UserCommand>,
     plot_config: PlotConfig,
+    send_messages: Vec<SendMessageConfig>,
 ) -> io::Result<()> {
-    let mut app = App::with_plot_config(plot_config);
+    let mut app = App::with_config(plot_config, send_messages);
     let mut input = EventStream::new();
     let mut tick = tokio::time::interval(Duration::from_millis(50));
     loop {
@@ -1362,8 +1269,8 @@ mod tests {
         }
 
         assert!(help_text(0).contains("Edit search"));
-        assert!(!help_text(0).contains("Send frame"));
-        assert!(help_text(4).contains("Send frame"));
+        assert!(!help_text(0).contains("Send selected once"));
+        assert!(help_text(4).contains("Send selected once"));
         assert!(!help_text(4).contains("Edit search"));
         assert!(help_text(MESSAGES_TAB).contains("Select row"));
         assert!(help_text(SIGNALS_TAB).contains("Select row"));
@@ -1459,7 +1366,7 @@ mod tests {
     }
 
     #[test]
-    fn trace_and_send_highlight_only_the_active_editor() {
+    fn trace_and_send_highlight_active_editors_and_rows() {
         let mut app = App::default();
         app.handle_key(key(KeyCode::Char('/')));
         assert!(rendered(&app).1 > 0);
@@ -1467,15 +1374,13 @@ mod tests {
         assert_eq!(rendered(&app).1, 0);
 
         app.tab = SEND_TAB;
-        app.handle_key(key(KeyCode::Char('i')));
-        assert!(rendered(&app).1 > 0);
+        let (text, highlighted) = rendered(&app);
+        assert!(text.contains("Messages [ACTIVE]"));
+        assert!(highlighted > 0);
+        app.handle_key(key(KeyCode::Right));
         app.handle_key(key(KeyCode::Enter));
-        assert_eq!(rendered(&app).1, 0);
-
-        app.handle_key(key(KeyCode::Char('d')));
-        assert!(rendered(&app).1 > 0);
+        assert!(rendered(&app).0.contains("Edit name"));
         app.handle_key(key(KeyCode::Esc));
-        assert_eq!(rendered(&app).1, 0);
 
         app.tab = 6;
         let (text, highlighted) = rendered(&app);
@@ -1520,15 +1425,21 @@ mod tests {
             channel: Some(test_channel(true, true, true)),
             ..App::default()
         };
-        app.handle_key(key(KeyCode::Char('i')));
+        app.handle_key(key(KeyCode::Right));
+        app.handle_key(key(KeyCode::Down));
+        app.handle_key(key(KeyCode::Enter));
         app.handle_key(key(KeyCode::Backspace));
         app.handle_key(key(KeyCode::Char('4')));
         app.handle_key(key(KeyCode::Enter));
-        app.handle_key(key(KeyCode::Char('f')));
+        for _ in 0..3 {
+            app.handle_key(key(KeyCode::Down));
+        }
+        app.handle_key(key(KeyCode::Char(' ')));
         let command = app.handle_key(key(KeyCode::Char('s')));
         assert_eq!(
             command,
             Some(UserCommand::Send(SendRequest {
+                entry_id: 1,
                 id: "0x124".to_owned(),
                 data: String::new(),
                 is_fd: true,
@@ -1557,14 +1468,11 @@ mod tests {
             ..App::default()
         };
 
-        app.handle_key(key(KeyCode::Char('f')));
+        select_send_fd(&mut app);
 
-        assert!(!app.send_fd);
-        assert!(
-            app.last_send_error
-                .as_deref()
-                .is_some_and(|error| error.contains("CAN FD is not supported"))
-        );
+        let text = rendered(&app).0;
+        assert!(text.contains("reports Classical CAN"));
+        assert!(text.contains("Send error"));
     }
 
     #[test]
@@ -1575,14 +1483,11 @@ mod tests {
             ..App::default()
         };
 
-        app.handle_key(key(KeyCode::Char('f')));
+        select_send_fd(&mut app);
 
-        assert!(!app.send_fd);
-        assert!(
-            app.last_send_error
-                .as_deref()
-                .is_some_and(|error| error.contains("Classical socket"))
-        );
+        let text = rendered(&app).0;
+        assert!(text.contains("supports CAN FD"));
+        assert!(text.contains("Send error"));
     }
 
     #[test]
@@ -1593,14 +1498,9 @@ mod tests {
             ..App::default()
         };
 
-        app.handle_key(key(KeyCode::Char('f')));
+        select_send_fd(&mut app);
 
-        assert!(!app.send_fd);
-        assert!(
-            app.last_send_error
-                .as_deref()
-                .is_some_and(|error| error.contains("FD mode is disabled"))
-        );
+        assert!(rendered(&app).0.contains("FD mode is disabled"));
     }
 
     #[test]
@@ -1611,14 +1511,18 @@ mod tests {
             ..App::default()
         };
 
-        app.handle_key(key(KeyCode::Char('f')));
-        assert!(app.send_fd);
-        app.handle_key(key(KeyCode::Char('b')));
-        assert!(app.send_brs);
+        select_send_fd(&mut app);
+        let text = rendered(&app).0;
+        assert!(text.contains("can_fd"));
+        assert!(text.contains("yes"));
 
-        app.handle_key(key(KeyCode::Char('f')));
-        assert!(!app.send_fd);
-        assert!(!app.send_brs);
+        app.handle_key(key(KeyCode::Down));
+        app.handle_key(key(KeyCode::Char(' ')));
+        assert!(rendered(&app).0.contains("FD+BRS"));
+
+        app.handle_key(key(KeyCode::Up));
+        app.handle_key(key(KeyCode::Char(' ')));
+        assert!(rendered(&app).0.contains("Classic"));
     }
 
     #[test]
@@ -1632,6 +1536,7 @@ mod tests {
         };
 
         app.apply_runtime_event(RuntimeEvent::SendError(SendFailureView {
+            entry_id: Some(1),
             error: Some("Network is down (os error 100)".to_owned()),
             constraints: vec![ChannelConstraint::LinkDown],
         }));
@@ -1639,6 +1544,14 @@ mod tests {
         let error = app.last_send_error.as_deref().unwrap();
         assert!(error.contains("Network is down (os error 100)"));
         assert!(error.contains("interface `can0` is DOWN"));
+    }
+
+    fn select_send_fd(app: &mut App) {
+        app.handle_key(key(KeyCode::Right));
+        for _ in 0..4 {
+            app.handle_key(key(KeyCode::Down));
+        }
+        app.handle_key(key(KeyCode::Char(' ')));
     }
 
     #[test]

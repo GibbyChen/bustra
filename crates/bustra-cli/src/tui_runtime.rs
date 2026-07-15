@@ -1,18 +1,24 @@
-use std::{path::PathBuf, time::SystemTime};
+use std::{
+    collections::HashMap,
+    future::pending,
+    path::PathBuf,
+    time::{Duration, Instant, SystemTime},
+};
 
 use anyhow::{Context, Result};
 use bustra_core::{
     Bus, CanFrame, ChannelCapabilities, ControllerConfig, ControllerEditCapabilities,
-    ControllerSnapshot, ControllerState, Direction, FileLogWriter, FrameKind, SessionHeader,
-    SocketConfig, load_project,
+    ControllerSnapshot, ControllerState, Direction, FileLogWriter, FrameKind, PeriodicSchedule,
+    ProjectConfig, SessionHeader, SocketConfig, load_project,
 };
 use bustra_dbc::{Database, DecodedMessage};
 use bustra_socketcan::{
     SocketCanBus, apply_controller_config, controller_snapshot, restart_controller,
 };
 use bustra_tui::{
-    ChannelView, DecodedMessageView, DecodedSignalView, PlotConfig, RuntimeEvent, SendFailureView,
-    SendRequest, UserCommand,
+    ChannelView, DecodedMessageView, DecodedSignalView, PeriodicSendRequest, PlotConfig,
+    RuntimeEvent, SendFailureView, SendMessageConfig, SendMode, SendRequest, SendTaskState,
+    SendTaskStatusView, UserCommand,
 };
 use tokio::sync::mpsc;
 
@@ -25,6 +31,12 @@ struct ResolvedOptions {
     output: Option<PathBuf>,
     socket: SocketConfig,
     plot: PlotConfig,
+    send_messages: Vec<SendMessageConfig>,
+}
+
+struct ActiveSchedule {
+    request: PeriodicSendRequest,
+    schedule: PeriodicSchedule,
 }
 
 pub async fn run(args: TuiArgs) -> Result<()> {
@@ -78,12 +90,22 @@ pub async fn run(args: TuiArgs) -> Result<()> {
         .await
         .context("TUI event channel closed during startup")?;
 
-    let ui = bustra_tui::run_with_config(event_receiver, command_sender, options.plot);
+    let ui = bustra_tui::run_with_send_config(
+        event_receiver,
+        command_sender,
+        options.plot,
+        options.send_messages.clone(),
+    );
     tokio::pin!(ui);
     let mut dropped_events = 0_u64;
     let mut ui_finished = None;
+    let mut active_schedules = HashMap::<u64, ActiveSchedule>::new();
 
     loop {
+        let next_deadline = active_schedules
+            .values()
+            .filter_map(|active| active.schedule.next_deadline())
+            .min();
         tokio::select! {
             result = &mut ui => {
                 ui_finished = Some(result);
@@ -92,66 +114,38 @@ pub async fn run(args: TuiArgs) -> Result<()> {
             command = command_receiver.recv() => {
                 match command {
                     Some(UserCommand::Send(request)) => {
-                        match build_frame(&options.interface, request) {
-                            Ok(frame) => {
-                                if let Some(channel) = refresh_channel(&options) {
-                                    let constraints = channel
-                                        .capabilities
-                                        .send_constraints(frame.is_fd);
-                                    let _ = event_sender
-                                        .send(RuntimeEvent::Channel(channel))
-                                        .await;
-                                    if !constraints.is_empty() {
-                                        let _ = event_sender
-                                            .send(RuntimeEvent::SendError(SendFailureView {
-                                                error: None,
-                                                constraints,
-                                            }))
-                                            .await;
-                                        continue;
-                                    }
-                                }
-                                match sender.send(&frame).await {
-                                    Ok(()) => {
-                                        if let Some(recorder) = &mut recorder {
-                                            recorder.write_frame(&frame)?;
-                                        }
-                                        publish(&event_sender, &mut dropped_events, RuntimeEvent::Frame {
-                                            decoded: decode_view(database.as_ref(), &frame, &event_sender).await,
-                                            frame,
-                                        });
-                                    }
-                                    Err(error) => {
-                                        let refreshed = refresh_channel(&options);
-                                        let constraints = refreshed
-                                            .as_ref()
-                                            .map_or_else(Vec::new, |channel| {
-                                                channel
-                                                    .capabilities
-                                                    .send_constraints(frame.is_fd)
-                                            });
-                                        if let Some(channel) = &refreshed {
-                                            let _ = event_sender
-                                                .send(RuntimeEvent::Channel(channel.clone()))
-                                                .await;
-                                        }
-                                        let _ = event_sender
-                                            .send(RuntimeEvent::SendError(SendFailureView {
-                                                error: Some(error.to_string()),
-                                                constraints,
-                                            }))
-                                            .await;
-                                    }
-                                }
-                            }
-                            Err(error) => {
-                                let _ = event_sender
-                                    .send(RuntimeEvent::SendError(SendFailureView {
-                                        error: Some(format!("frame validation failed: {error:#}")),
-                                        constraints: Vec::new(),
-                                    }))
-                                    .await;
-                            }
+                        transmit(
+                            &options,
+                            &sender,
+                            &request,
+                            database.as_ref(),
+                            &mut recorder,
+                            &event_sender,
+                            &mut dropped_events,
+                            true,
+                        )
+                        .await?;
+                    }
+                    Some(UserCommand::PeriodicStart(request)) => {
+                        start_periodic(
+                            &options,
+                            request,
+                            &mut active_schedules,
+                            &event_sender,
+                        )
+                        .await;
+                    }
+                    Some(UserCommand::PeriodicStop(entry_id)) => {
+                        if let Some(active) = active_schedules.remove(&entry_id) {
+                            let _ = event_sender
+                                .send(RuntimeEvent::SendTaskStatus(SendTaskStatusView {
+                                    entry_id,
+                                    state: SendTaskState::Stopped,
+                                    sent: active.schedule.sent(),
+                                    missed_deadlines: active.schedule.missed_deadlines(),
+                                    error: None,
+                                }))
+                                .await;
                         }
                     }
                     Some(UserCommand::ControllerRefresh) => {
@@ -201,6 +195,72 @@ pub async fn run(args: TuiArgs) -> Result<()> {
                     Some(UserCommand::Quit) | None => break,
                 }
             }
+            () = wait_for_deadline(next_deadline) => {
+                let now = Instant::now();
+                let mut due = active_schedules
+                    .iter()
+                    .filter(|(_, active)| {
+                        active.schedule.next_deadline().is_some_and(|deadline| deadline <= now)
+                    })
+                    .map(|(entry_id, _)| *entry_id)
+                    .collect::<Vec<_>>();
+                due.sort_unstable();
+                for entry_id in due {
+                    let Some(request) = active_schedules
+                        .get(&entry_id)
+                        .map(|active| active.request.frame.clone())
+                    else {
+                        continue;
+                    };
+                    let sent = transmit(
+                        &options,
+                        &sender,
+                        &request,
+                        database.as_ref(),
+                        &mut recorder,
+                        &event_sender,
+                        &mut dropped_events,
+                        false,
+                    )
+                    .await?;
+                    if !sent {
+                        if let Some(active) = active_schedules.remove(&entry_id) {
+                            let _ = event_sender
+                                .send(RuntimeEvent::SendTaskStatus(SendTaskStatusView {
+                                    entry_id,
+                                    state: SendTaskState::Failed,
+                                    sent: active.schedule.sent(),
+                                    missed_deadlines: active.schedule.missed_deadlines(),
+                                    error: None,
+                                }))
+                                .await;
+                        }
+                        continue;
+                    }
+                    let Some(active) = active_schedules.get_mut(&entry_id) else {
+                        continue;
+                    };
+                    active.schedule.mark_sent(Instant::now());
+                    let completed = active.schedule.next_deadline().is_none();
+                    let status = SendTaskStatusView {
+                        entry_id,
+                        state: if completed {
+                            SendTaskState::Completed
+                        } else {
+                            SendTaskState::Running
+                        },
+                        sent: active.schedule.sent(),
+                        missed_deadlines: active.schedule.missed_deadlines(),
+                        error: None,
+                    };
+                    let _ = event_sender
+                        .send(RuntimeEvent::SendTaskStatus(status))
+                        .await;
+                    if completed {
+                        active_schedules.remove(&entry_id);
+                    }
+                }
+            }
             result = receiver.receive() => {
                 match result {
                     Ok(frame) => {
@@ -237,6 +297,162 @@ pub async fn run(args: TuiArgs) -> Result<()> {
         eprintln!("recorded {} frame(s)", summary.frames);
     }
     Ok(())
+}
+
+async fn start_periodic(
+    options: &ResolvedOptions,
+    request: PeriodicSendRequest,
+    active_schedules: &mut HashMap<u64, ActiveSchedule>,
+    events: &mpsc::Sender<RuntimeEvent>,
+) {
+    let entry_id = request.frame.entry_id;
+    if active_schedules.contains_key(&entry_id) {
+        send_failure(
+            events,
+            entry_id,
+            Some("periodic task is already running".to_owned()),
+            Vec::new(),
+        )
+        .await;
+        return;
+    }
+    let frame = match build_frame(&options.interface, &request.frame) {
+        Ok(frame) => frame,
+        Err(error) => {
+            send_failure(
+                events,
+                entry_id,
+                Some(format!("frame validation failed: {error:#}")),
+                Vec::new(),
+            )
+            .await;
+            return;
+        }
+    };
+    if let Some(channel) = refresh_channel(options) {
+        let constraints = channel.capabilities.send_constraints(frame.is_fd);
+        let _ = events.send(RuntimeEvent::Channel(channel)).await;
+        if !constraints.is_empty() {
+            send_failure(events, entry_id, None, constraints).await;
+            return;
+        }
+    }
+    let Some(schedule) = PeriodicSchedule::new(
+        Instant::now(),
+        Duration::from_millis(request.initial_delay_ms),
+        Duration::from_millis(request.period_ms),
+        request.count,
+    ) else {
+        send_failure(
+            events,
+            entry_id,
+            Some("period must be greater than zero and count must not be zero".to_owned()),
+            Vec::new(),
+        )
+        .await;
+        return;
+    };
+    active_schedules.insert(entry_id, ActiveSchedule { request, schedule });
+    let _ = events
+        .send(RuntimeEvent::SendTaskStatus(SendTaskStatusView {
+            entry_id,
+            state: SendTaskState::Running,
+            sent: 0,
+            missed_deadlines: 0,
+            error: None,
+        }))
+        .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn transmit(
+    options: &ResolvedOptions,
+    sender: &SocketCanBus,
+    request: &SendRequest,
+    database: Option<&Database>,
+    recorder: &mut Option<FileLogWriter>,
+    events: &mpsc::Sender<RuntimeEvent>,
+    dropped_events: &mut u64,
+    notify_once: bool,
+) -> Result<bool> {
+    let frame = match build_frame(&options.interface, request) {
+        Ok(frame) => frame,
+        Err(error) => {
+            send_failure(
+                events,
+                request.entry_id,
+                Some(format!("frame validation failed: {error:#}")),
+                Vec::new(),
+            )
+            .await;
+            return Ok(false);
+        }
+    };
+    if let Some(channel) = refresh_channel(options) {
+        let constraints = channel.capabilities.send_constraints(frame.is_fd);
+        let _ = events.send(RuntimeEvent::Channel(channel)).await;
+        if !constraints.is_empty() {
+            send_failure(events, request.entry_id, None, constraints).await;
+            return Ok(false);
+        }
+    }
+    if let Err(error) = sender.send(&frame).await {
+        let refreshed = refresh_channel(options);
+        let constraints = refreshed.as_ref().map_or_else(Vec::new, |channel| {
+            channel.capabilities.send_constraints(frame.is_fd)
+        });
+        if let Some(channel) = refreshed {
+            let _ = events.send(RuntimeEvent::Channel(channel)).await;
+        }
+        send_failure(
+            events,
+            request.entry_id,
+            Some(error.to_string()),
+            constraints,
+        )
+        .await;
+        return Ok(false);
+    }
+    if let Some(recorder) = recorder {
+        recorder.write_frame(&frame)?;
+    }
+    publish(
+        events,
+        dropped_events,
+        RuntimeEvent::Frame {
+            decoded: decode_view(database, &frame, events).await,
+            frame,
+        },
+    );
+    if notify_once {
+        let _ = events
+            .send(RuntimeEvent::SendSucceeded(request.entry_id))
+            .await;
+    }
+    Ok(true)
+}
+
+async fn send_failure(
+    events: &mpsc::Sender<RuntimeEvent>,
+    entry_id: u64,
+    error: Option<String>,
+    constraints: Vec<bustra_core::ChannelConstraint>,
+) {
+    let _ = events
+        .send(RuntimeEvent::SendError(SendFailureView {
+            entry_id: Some(entry_id),
+            error,
+            constraints,
+        }))
+        .await;
+}
+
+async fn wait_for_deadline(deadline: Option<Instant>) {
+    if let Some(deadline) = deadline {
+        tokio::time::sleep_until(deadline.into()).await;
+    } else {
+        pending::<()>().await;
+    }
 }
 
 struct AppliedController {
@@ -322,6 +538,9 @@ fn resolve_options(args: TuiArgs) -> Result<ResolvedOptions> {
     let project_channel = project
         .as_ref()
         .and_then(|project| project.channels.first());
+    let send_messages = project
+        .as_ref()
+        .map_or_else(Vec::new, project_send_messages);
     let interface = args
         .interface
         .or_else(|| project_channel.map(|channel| channel.interface.clone()))
@@ -362,10 +581,33 @@ fn resolve_options(args: TuiArgs) -> Result<ResolvedOptions> {
         output,
         socket,
         plot,
+        send_messages,
     })
 }
 
-fn build_frame(interface: &str, request: SendRequest) -> Result<CanFrame> {
+fn project_send_messages(project: &ProjectConfig) -> Vec<SendMessageConfig> {
+    let Some(channel) = project.channels.first() else {
+        return Vec::new();
+    };
+    project
+        .periodic
+        .iter()
+        .filter(|message| message.enabled && message.channel == channel.name)
+        .map(|message| SendMessageConfig {
+            name: message.name.clone().unwrap_or_else(|| message.id.clone()),
+            id: message.id.clone(),
+            data: message.data.clone(),
+            mode: SendMode::Periodic,
+            is_fd: channel.fd,
+            bit_rate_switch: message.brs,
+            period_ms: message.period_ms,
+            initial_delay_ms: message.initial_delay_ms,
+            count: message.count,
+        })
+        .collect()
+}
+
+fn build_frame(interface: &str, request: &SendRequest) -> Result<CanFrame> {
     let id = request.id.parse().context("invalid CAN ID")?;
     let data = display::parse_data(&request.data)?;
     let dlc = u8::try_from(data.len()).context("payload is too long")?;
@@ -437,13 +679,14 @@ fn now_ns() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bustra_core::{CanId, ControllerMode};
+    use bustra_core::{CanId, ControllerMode, parse_project};
 
     #[test]
     fn builds_valid_raw_send_frames() {
         let frame = build_frame(
             "vcan0",
-            SendRequest {
+            &SendRequest {
+                entry_id: 1,
                 id: "e:0x123".to_owned(),
                 data: "01 02".to_owned(),
                 is_fd: false,
@@ -469,6 +712,82 @@ mod tests {
                 autoscale: None,
             })
             .is_err()
+        );
+    }
+
+    #[test]
+    fn maps_enabled_periodic_frames_for_the_active_project_channel() {
+        let project = parse_project(
+            r#"
+channels:
+  - { name: primary, interface: vcan0, fd: true }
+  - { name: secondary, interface: vcan1 }
+periodic:
+  - { name: Heartbeat, channel: primary, id: "0x100", data: "01", period_ms: 20, initial_delay_ms: 5, count: 3, brs: true }
+  - { name: Disabled, channel: primary, id: "0x101", data: "02", period_ms: 30, enabled: false }
+  - { name: Other, channel: secondary, id: "0x102", data: "03", period_ms: 40 }
+"#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            project_send_messages(&project),
+            vec![SendMessageConfig {
+                name: "Heartbeat".to_owned(),
+                id: "0x100".to_owned(),
+                data: "01".to_owned(),
+                mode: SendMode::Periodic,
+                is_fd: true,
+                bit_rate_switch: true,
+                period_ms: 20,
+                initial_delay_ms: 5,
+                count: Some(3),
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn starts_a_valid_periodic_task_without_sending_immediately() {
+        let options = ResolvedOptions {
+            interface: "bustra-test-missing0".to_owned(),
+            fd: false,
+            dbc: None,
+            output: None,
+            socket: SocketConfig::default(),
+            plot: PlotConfig::default(),
+            send_messages: Vec::new(),
+        };
+        let request = PeriodicSendRequest {
+            frame: SendRequest {
+                entry_id: 7,
+                id: "0x123".to_owned(),
+                data: "01 02".to_owned(),
+                is_fd: false,
+                bit_rate_switch: false,
+            },
+            period_ms: 100,
+            initial_delay_ms: 50,
+            count: Some(2),
+        };
+        let (events, mut receiver) = mpsc::channel(4);
+        let mut active = HashMap::new();
+
+        start_periodic(&options, request, &mut active, &events).await;
+
+        assert!(active.contains_key(&7));
+        assert!(active[&7].schedule.next_deadline().is_some());
+        let Some(RuntimeEvent::SendTaskStatus(status)) = receiver.recv().await else {
+            panic!("expected periodic running status");
+        };
+        assert_eq!(
+            status,
+            SendTaskStatusView {
+                entry_id: 7,
+                state: SendTaskState::Running,
+                sent: 0,
+                missed_deadlines: 0,
+                error: None,
+            }
         );
     }
 
