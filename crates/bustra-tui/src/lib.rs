@@ -2,7 +2,10 @@
 
 use std::{collections::VecDeque, io, time::Duration};
 
-use bustra_core::{CanFrame, CanId, Direction, FrameStatistics};
+use bustra_core::{
+    CanFrame, CanId, ChannelCapabilities, ChannelConstraint, ControllerState, Direction,
+    FrameStatistics,
+};
 use crossterm::event::{Event, EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use futures_util::StreamExt;
 use ratatui::{
@@ -51,6 +54,18 @@ pub struct DecodedSignalView {
     pub unit: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChannelView {
+    pub capabilities: ChannelCapabilities,
+    pub local_echo: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SendFailureView {
+    pub error: Option<String>,
+    pub constraints: Vec<ChannelConstraint>,
+}
+
 #[derive(Debug)]
 pub enum RuntimeEvent {
     Frame {
@@ -58,16 +73,13 @@ pub enum RuntimeEvent {
         decoded: Option<DecodedMessageView>,
     },
     DecodeError(String),
-    Channel {
-        interface: String,
-        fd_socket: bool,
-        local_echo: bool,
-    },
+    Channel(ChannelView),
     Status {
         dropped_events: u64,
         recording: bool,
     },
     Error(String),
+    SendError(SendFailureView),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -139,9 +151,8 @@ struct App {
     dropped_events: u64,
     recording: bool,
     last_error: Option<String>,
-    target_interface: Option<String>,
-    fd_socket: bool,
-    local_echo: bool,
+    channel: Option<ChannelView>,
+    last_send_error: Option<String>,
 }
 
 impl Default for App {
@@ -175,9 +186,8 @@ impl App {
             dropped_events: 0,
             recording: false,
             last_error: None,
-            target_interface: None,
-            fd_socket: false,
-            local_echo: true,
+            channel: None,
+            last_send_error: None,
         }
     }
 
@@ -188,15 +198,7 @@ impl App {
                 self.decode_errors += 1;
                 self.last_error = Some(error);
             }
-            RuntimeEvent::Channel {
-                interface,
-                fd_socket,
-                local_echo,
-            } => {
-                self.target_interface = Some(interface);
-                self.fd_socket = fd_socket;
-                self.local_echo = local_echo;
-            }
+            RuntimeEvent::Channel(channel) => self.channel = Some(channel),
             RuntimeEvent::Status {
                 dropped_events,
                 recording,
@@ -205,6 +207,11 @@ impl App {
                 self.recording = recording;
             }
             RuntimeEvent::Error(error) => self.last_error = Some(error),
+            RuntimeEvent::SendError(failure) => {
+                let error = format_send_failure(&failure, self.channel.as_ref());
+                self.last_send_error = Some(error.clone());
+                self.last_error = Some(error);
+            }
         }
     }
 
@@ -212,7 +219,10 @@ impl App {
         self.statistics.update(&frame);
         match frame.direction {
             Direction::Rx => self.rx += 1,
-            Direction::Tx => self.tx += 1,
+            Direction::Tx => {
+                self.tx += 1;
+                self.last_send_error = None;
+            }
         }
         if let Some(message) = &decoded {
             self.update_signal_series(frame.timestamp_ns, frame.id, message);
@@ -360,9 +370,16 @@ impl App {
                 None
             }
             KeyCode::Char('f') if self.tab == 4 => {
-                self.send_fd = !self.send_fd;
-                if !self.send_fd {
+                if self.send_fd {
+                    self.send_fd = false;
                     self.send_brs = false;
+                    self.last_send_error = None;
+                } else if let Some(error) = self.fd_enable_error() {
+                    self.last_send_error = Some(error.clone());
+                    self.last_error = Some(error);
+                } else {
+                    self.send_fd = true;
+                    self.last_send_error = None;
                 }
                 None
             }
@@ -398,6 +415,20 @@ impl App {
             Editor::SendId => &mut self.send_id,
             Editor::SendData => &mut self.send_data,
         }
+    }
+
+    fn fd_enable_error(&self) -> Option<String> {
+        let Some(channel) = &self.channel else {
+            return Some(
+                "CAN FD capability is unavailable for the current channel; wait for controller inspection to complete"
+                    .to_owned(),
+            );
+        };
+        channel
+            .capabilities
+            .validate_fd()
+            .err()
+            .map(|constraint| format_channel_constraint(constraint, &channel.capabilities))
     }
 
     fn render(&self, frame: &mut Frame<'_>) {
@@ -707,20 +738,46 @@ impl App {
     }
 
     fn render_send(&self, frame: &mut Frame<'_>, area: Rect) {
-        let text = vec![
+        let (interface, driver, link, state, socket, fd_capable, fd_mode, local_echo) =
+            self.channel.as_ref().map_or(
+                (
+                    "unknown",
+                    "unknown",
+                    "unknown",
+                    "unknown".to_owned(),
+                    "unknown",
+                    "unknown",
+                    "unknown",
+                    "unknown",
+                ),
+                |channel| {
+                    let capabilities = &channel.capabilities;
+                    (
+                        capabilities.interface.as_str(),
+                        capabilities.driver.as_deref().unwrap_or("unknown"),
+                        if capabilities.link_up { "UP" } else { "DOWN" },
+                        controller_state_label(capabilities.controller_state).to_owned(),
+                        if capabilities.fd_socket {
+                            "CAN FD"
+                        } else {
+                            "Classical"
+                        },
+                        yes_no(capabilities.can_fd_capable),
+                        on_off(capabilities.fd_mode_enabled),
+                        on_off(channel.local_echo),
+                    )
+                },
+            );
+        let mut text = vec![
             Line::from(vec![
                 Span::styled("Target: ", Style::default().add_modifier(Modifier::BOLD)),
-                Span::raw(self.target_interface.as_deref().unwrap_or("unknown")),
                 Span::raw(format!(
-                    "    socket={} local-echo={}",
-                    if self.fd_socket {
-                        "CAN FD"
-                    } else {
-                        "Classical"
-                    },
-                    if self.local_echo { "on" } else { "off" }
+                    "{interface} driver={driver} link={link} state={state}"
                 )),
             ]),
+            Line::from(format!(
+                "Socket: {socket}    FD capable={fd_capable} mode={fd_mode} local-echo={local_echo}"
+            )),
             Line::from(vec![
                 Span::styled("ID:   ", Style::default().add_modifier(Modifier::BOLD)),
                 Span::raw(&self.send_id),
@@ -744,6 +801,15 @@ impl App {
                 },
                 if self.send_brs { " + BRS" } else { "" }
             )),
+        ];
+        if let Some(error) = &self.last_send_error {
+            text.push(Line::from(""));
+            text.push(Line::styled(
+                format!("Send error: {error}"),
+                Style::default().fg(Color::Red),
+            ));
+        }
+        text.extend([
             Line::from(""),
             Line::styled(
                 "Press s to send",
@@ -751,7 +817,7 @@ impl App {
                     .fg(Color::Cyan)
                     .add_modifier(Modifier::BOLD),
             ),
-        ];
+        ]);
         frame.render_widget(
             Paragraph::new(text)
                 .block(Block::default().borders(Borders::ALL).title(" Send "))
@@ -762,15 +828,26 @@ impl App {
 
     fn render_status(&self, frame: &mut Frame<'_>, area: Rect) {
         let error = self.last_error.as_deref().unwrap_or("none");
+        let channel = self.channel.as_ref();
+        let capabilities = channel.map(|value| &value.capabilities);
         let text = format!(
-            "Interface:       {}\nSocket mode:     {}\nLocal echo:      {}\nReceived:        {}\nTransmitted:     {}\nDropped events:  {}\nDecode errors:   {}\nRecording:       {}\nLast error:      {}",
-            self.target_interface.as_deref().unwrap_or("unknown"),
-            if self.fd_socket {
+            "Interface:       {}\nDriver:          {}\nLink:            {}\nController:      {}\nSocket mode:     {}\nFD capable:      {}\nFD mode:         {}\nLocal echo:      {}\nReceived:        {}\nTransmitted:     {}\nDropped events:  {}\nDecode errors:   {}\nRecording:       {}\nLast error:      {}",
+            capabilities.map_or("unknown", |value| value.interface.as_str()),
+            capabilities
+                .and_then(|value| value.driver.as_deref())
+                .unwrap_or("unknown"),
+            capabilities.map_or("unknown", |value| if value.link_up { "UP" } else { "DOWN" }),
+            capabilities.map_or("unknown", |value| controller_state_label(
+                value.controller_state
+            )),
+            capabilities.map_or("unknown", |value| if value.fd_socket {
                 "CAN FD"
             } else {
                 "Classical"
-            },
-            if self.local_echo { "on" } else { "off" },
+            }),
+            capabilities.map_or("unknown", |value| yes_no(value.can_fd_capable)),
+            capabilities.map_or("unknown", |value| on_off(value.fd_mode_enabled)),
+            channel.map_or("unknown", |value| on_off(value.local_echo)),
             self.rx,
             self.tx,
             self.dropped_events,
@@ -797,6 +874,78 @@ impl App {
             .block(Block::default().borders(Borders::ALL).title(" Help ")),
             area,
         );
+    }
+}
+
+fn format_send_failure(failure: &SendFailureView, channel: Option<&ChannelView>) -> String {
+    let constraints = channel.map_or_else(Vec::new, |channel| {
+        failure
+            .constraints
+            .iter()
+            .map(|constraint| format_channel_constraint(*constraint, &channel.capabilities))
+            .collect::<Vec<_>>()
+    });
+    match (&failure.error, constraints.is_empty()) {
+        (Some(error), true) => format!("send failed: {error}"),
+        (Some(error), false) => {
+            format!(
+                "send failed: {error}; diagnosis: {}",
+                constraints.join("; ")
+            )
+        }
+        (None, false) => format!("send blocked: {}", constraints.join("; ")),
+        (None, true) => "send failed for an unknown reason".to_owned(),
+    }
+}
+
+fn format_channel_constraint(
+    constraint: ChannelConstraint,
+    capabilities: &ChannelCapabilities,
+) -> String {
+    match constraint {
+        ChannelConstraint::CanFdUnsupported => {
+            let driver = capabilities.driver.as_deref().unwrap_or("unknown driver");
+            format!(
+                "interface `{}` ({driver}) reports Classical CAN only; CAN FD is not supported",
+                capabilities.interface
+            )
+        }
+        ChannelConstraint::ClassicalSocket => format!(
+            "interface `{}` supports CAN FD, but the TUI opened a Classical socket; set `channel.fd: true` and restart the TUI",
+            capabilities.interface
+        ),
+        ChannelConstraint::FdModeDisabled => format!(
+            "interface `{}` supports CAN FD, but controller FD mode is disabled; apply an FD controller configuration before restarting the TUI",
+            capabilities.interface
+        ),
+        ChannelConstraint::LinkDown => format!(
+            "interface `{}` is DOWN; apply the project controller settings or bring the link up",
+            capabilities.interface
+        ),
+        ChannelConstraint::BusOff => {
+            "controller is BUS-OFF; check bitrate, wiring and termination, then restart it"
+                .to_owned()
+        }
+    }
+}
+
+const fn yes_no(value: bool) -> &'static str {
+    if value { "yes" } else { "no" }
+}
+
+const fn on_off(value: bool) -> &'static str {
+    if value { "on" } else { "off" }
+}
+
+const fn controller_state_label(state: ControllerState) -> &'static str {
+    match state {
+        ControllerState::ErrorActive => "error-active",
+        ControllerState::ErrorWarning => "error-warning",
+        ControllerState::ErrorPassive => "error-passive",
+        ControllerState::BusOff => "bus-off",
+        ControllerState::Stopped => "stopped",
+        ControllerState::Sleeping => "sleeping",
+        ControllerState::Unknown => "unknown",
     }
 }
 
@@ -954,6 +1103,22 @@ mod tests {
         KeyEvent::new(code, KeyModifiers::NONE)
     }
 
+    fn test_channel(can_fd_capable: bool, fd_socket: bool, fd_mode_enabled: bool) -> ChannelView {
+        ChannelView {
+            capabilities: ChannelCapabilities {
+                interface: "vcan0".to_owned(),
+                driver: None,
+                is_virtual: true,
+                link_up: true,
+                controller_state: ControllerState::ErrorActive,
+                fd_socket,
+                can_fd_capable,
+                fd_mode_enabled,
+            },
+            local_echo: true,
+        }
+    }
+
     #[test]
     fn pause_freezes_trace_but_keeps_statistics_current() {
         let mut app = App::default();
@@ -968,20 +1133,18 @@ mod tests {
     #[test]
     fn channel_event_exposes_actual_send_target() {
         let mut app = App::default();
-        app.apply_runtime_event(RuntimeEvent::Channel {
-            interface: "vcan0".to_owned(),
-            fd_socket: false,
-            local_echo: true,
-        });
-        assert_eq!(app.target_interface.as_deref(), Some("vcan0"));
-        assert!(!app.fd_socket);
-        assert!(app.local_echo);
+        app.apply_runtime_event(RuntimeEvent::Channel(test_channel(true, false, true)));
+        let channel = app.channel.as_ref().unwrap();
+        assert_eq!(channel.capabilities.interface, "vcan0");
+        assert!(!channel.capabilities.fd_socket);
+        assert!(channel.local_echo);
     }
 
     #[test]
     fn edits_and_emits_a_send_request() {
         let mut app = App {
             tab: 4,
+            channel: Some(test_channel(true, true, true)),
             ..App::default()
         };
         app.handle_key(key(KeyCode::Char('i')));
@@ -999,6 +1162,110 @@ mod tests {
                 bit_rate_switch: false,
             }))
         );
+    }
+
+    #[test]
+    fn rejects_fd_on_a_classical_only_controller() {
+        let mut app = App {
+            tab: 4,
+            channel: Some(ChannelView {
+                capabilities: ChannelCapabilities {
+                    interface: "can0".to_owned(),
+                    driver: Some("peak_usb".to_owned()),
+                    is_virtual: false,
+                    link_up: true,
+                    controller_state: ControllerState::ErrorActive,
+                    fd_socket: false,
+                    can_fd_capable: false,
+                    fd_mode_enabled: false,
+                },
+                local_echo: true,
+            }),
+            ..App::default()
+        };
+
+        app.handle_key(key(KeyCode::Char('f')));
+
+        assert!(!app.send_fd);
+        assert!(
+            app.last_send_error
+                .as_deref()
+                .is_some_and(|error| error.contains("CAN FD is not supported"))
+        );
+    }
+
+    #[test]
+    fn rejects_fd_when_the_socket_is_classical() {
+        let mut app = App {
+            tab: 4,
+            channel: Some(test_channel(true, false, true)),
+            ..App::default()
+        };
+
+        app.handle_key(key(KeyCode::Char('f')));
+
+        assert!(!app.send_fd);
+        assert!(
+            app.last_send_error
+                .as_deref()
+                .is_some_and(|error| error.contains("Classical socket"))
+        );
+    }
+
+    #[test]
+    fn rejects_fd_when_controller_fd_mode_is_disabled() {
+        let mut app = App {
+            tab: 4,
+            channel: Some(test_channel(true, true, false)),
+            ..App::default()
+        };
+
+        app.handle_key(key(KeyCode::Char('f')));
+
+        assert!(!app.send_fd);
+        assert!(
+            app.last_send_error
+                .as_deref()
+                .is_some_and(|error| error.contains("FD mode is disabled"))
+        );
+    }
+
+    #[test]
+    fn toggles_fd_when_controller_and_socket_are_ready() {
+        let mut app = App {
+            tab: 4,
+            channel: Some(test_channel(true, true, true)),
+            ..App::default()
+        };
+
+        app.handle_key(key(KeyCode::Char('f')));
+        assert!(app.send_fd);
+        app.handle_key(key(KeyCode::Char('b')));
+        assert!(app.send_brs);
+
+        app.handle_key(key(KeyCode::Char('f')));
+        assert!(!app.send_fd);
+        assert!(!app.send_brs);
+    }
+
+    #[test]
+    fn presents_structured_send_constraints_and_raw_errors() {
+        let mut channel = test_channel(true, true, true);
+        channel.capabilities.interface = "can0".to_owned();
+        channel.capabilities.link_up = false;
+        let mut app = App {
+            channel: Some(channel),
+            ..App::default()
+        };
+
+        app.apply_runtime_event(RuntimeEvent::SendError(SendFailureView {
+            error: Some("Network is down (os error 100)".to_owned()),
+            constraints: vec![ChannelConstraint::LinkDown],
+        }));
+
+        let error = app.last_send_error.as_deref().unwrap();
+        assert!(error.contains("Network is down (os error 100)"));
+        assert!(error.contains("interface `can0` is DOWN"));
     }
 
     #[test]

@@ -2,12 +2,14 @@ use std::{path::PathBuf, time::SystemTime};
 
 use anyhow::{Context, Result};
 use bustra_core::{
-    Bus, CanFrame, Direction, FileLogWriter, FrameKind, SessionHeader, SocketConfig, load_project,
+    Bus, CanFrame, ChannelCapabilities, Direction, FileLogWriter, FrameKind, SessionHeader,
+    SocketConfig, load_project,
 };
 use bustra_dbc::{Database, DecodedMessage};
-use bustra_socketcan::SocketCanBus;
+use bustra_socketcan::{SocketCanBus, controller_snapshot};
 use bustra_tui::{
-    DecodedMessageView, DecodedSignalView, PlotConfig, RuntimeEvent, SendRequest, UserCommand,
+    ChannelView, DecodedMessageView, DecodedSignalView, PlotConfig, RuntimeEvent, SendFailureView,
+    SendRequest, UserCommand,
 };
 use tokio::sync::mpsc;
 
@@ -25,6 +27,13 @@ struct ResolvedOptions {
 pub async fn run(args: TuiArgs) -> Result<()> {
     let options = resolve_options(args)?;
     let database = options.dbc.as_ref().map(Database::load).transpose()?;
+    let controller = controller_snapshot(&options.interface).with_context(|| {
+        format!(
+            "failed to inspect CAN controller `{}` before TUI startup",
+            options.interface
+        )
+    })?;
+    let channel = channel_view(&controller, options.fd, options.socket.local_echo);
     let mut receiver =
         SocketCanBus::open_with_config(&options.interface, options.fd, &options.socket)?;
     let sender = SocketCanBus::open_with_config(&options.interface, options.fd, &options.socket)?;
@@ -51,11 +60,7 @@ pub async fn run(args: TuiArgs) -> Result<()> {
     let (event_sender, event_receiver) = mpsc::channel(2_048);
     let (command_sender, mut command_receiver) = mpsc::channel(32);
     event_sender
-        .send(RuntimeEvent::Channel {
-            interface: options.interface.clone(),
-            fd_socket: options.fd,
-            local_echo: options.socket.local_echo,
-        })
+        .send(RuntimeEvent::Channel(channel))
         .await
         .context("TUI event channel closed during channel setup")?;
     event_sender
@@ -81,22 +86,64 @@ pub async fn run(args: TuiArgs) -> Result<()> {
                 match command {
                     Some(UserCommand::Send(request)) => {
                         match build_frame(&options.interface, request) {
-                            Ok(frame) => match sender.send(&frame).await {
-                                Ok(()) => {
-                                    if let Some(recorder) = &mut recorder {
-                                        recorder.write_frame(&frame)?;
+                            Ok(frame) => {
+                                if let Some(channel) = refresh_channel(&options) {
+                                    let constraints = channel
+                                        .capabilities
+                                        .send_constraints(frame.is_fd);
+                                    let _ = event_sender
+                                        .send(RuntimeEvent::Channel(channel))
+                                        .await;
+                                    if !constraints.is_empty() {
+                                        let _ = event_sender
+                                            .send(RuntimeEvent::SendError(SendFailureView {
+                                                error: None,
+                                                constraints,
+                                            }))
+                                            .await;
+                                        continue;
                                     }
-                                    publish(&event_sender, &mut dropped_events, RuntimeEvent::Frame {
-                                        decoded: decode_view(database.as_ref(), &frame, &event_sender).await,
-                                        frame,
-                                    });
                                 }
-                                Err(error) => {
-                                    let _ = event_sender.send(RuntimeEvent::Error(error.to_string())).await;
+                                match sender.send(&frame).await {
+                                    Ok(()) => {
+                                        if let Some(recorder) = &mut recorder {
+                                            recorder.write_frame(&frame)?;
+                                        }
+                                        publish(&event_sender, &mut dropped_events, RuntimeEvent::Frame {
+                                            decoded: decode_view(database.as_ref(), &frame, &event_sender).await,
+                                            frame,
+                                        });
+                                    }
+                                    Err(error) => {
+                                        let refreshed = refresh_channel(&options);
+                                        let constraints = refreshed
+                                            .as_ref()
+                                            .map_or_else(Vec::new, |channel| {
+                                                channel
+                                                    .capabilities
+                                                    .send_constraints(frame.is_fd)
+                                            });
+                                        if let Some(channel) = &refreshed {
+                                            let _ = event_sender
+                                                .send(RuntimeEvent::Channel(channel.clone()))
+                                                .await;
+                                        }
+                                        let _ = event_sender
+                                            .send(RuntimeEvent::SendError(SendFailureView {
+                                                error: Some(error.to_string()),
+                                                constraints,
+                                            }))
+                                            .await;
+                                    }
                                 }
-                            },
+                            }
                             Err(error) => {
-                                let _ = event_sender.send(RuntimeEvent::Error(format!("{error:#}"))).await;
+                                let _ = event_sender
+                                    .send(RuntimeEvent::SendError(SendFailureView {
+                                        error: Some(format!("frame validation failed: {error:#}")),
+                                        constraints: Vec::new(),
+                                    }))
+                                    .await;
                             }
                         }
                     }
@@ -139,6 +186,23 @@ pub async fn run(args: TuiArgs) -> Result<()> {
         eprintln!("recorded {} frame(s)", summary.frames);
     }
     Ok(())
+}
+
+fn channel_view(
+    snapshot: &bustra_core::ControllerSnapshot,
+    fd_socket: bool,
+    local_echo: bool,
+) -> ChannelView {
+    ChannelView {
+        capabilities: ChannelCapabilities::from_controller(snapshot, fd_socket),
+        local_echo,
+    }
+}
+
+fn refresh_channel(options: &ResolvedOptions) -> Option<ChannelView> {
+    controller_snapshot(&options.interface)
+        .ok()
+        .map(|snapshot| channel_view(&snapshot, options.fd, options.socket.local_echo))
 }
 
 fn resolve_options(args: TuiArgs) -> Result<ResolvedOptions> {

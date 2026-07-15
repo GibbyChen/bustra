@@ -154,9 +154,17 @@ bustra tui --project examples/project.yaml --history-samples 10000 --plot-window
 - `f`/`b`：在 Send 页切换 CAN FD/BRS；`s` 发送。
 - `?`：帮助；`q` 或 `Ctrl-C`：退出。
 
-Send 和 Status 页面会显示实际目标接口、socket 模式及 local echo 状态。
+Send 和 Status 页面会显示实际目标接口、驱动、链路/控制器状态、socket 模式、FD 能力、
+FD controller mode 及 local echo 状态。Send 页按 `f` 切换到 FD 前会检查设备能力、实际
+socket 和 controller FD mode；不满足条件时保持 Classical CAN 并直接显示原因。发送失败时
+Send 页保留内核原始错误，并针对接口 DOWN、BUS-OFF 和 FD 配置不匹配给出诊断提示；发送
+前已能确认的阻塞状态由 Core 校验直接拒绝，不再调用无效的 SocketCAN send。
+
 `examples/project.yaml` 固定用于 `vcan0` 仿真；连接 PCAN 时请使用
 `examples/pcan-classic.yaml`，或通过 `--interface can0` 显式覆盖接口。
+TUI 不会隐式修改真实控制器参数，使用 PCAN 工程前先执行
+`bustra link apply --project examples/pcan-classic.yaml`。该 Classic-only PCAN 上按 `f`
+会明确提示硬件不支持 CAN FD。
 
 ## YAML 工程
 

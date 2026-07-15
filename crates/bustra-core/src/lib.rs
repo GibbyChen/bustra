@@ -18,9 +18,9 @@ pub use config::{
     load_project, parse_project,
 };
 pub use controller::{
-    BitTiming, BitTimingLimits, CapabilitySupport, ControllerChange, ControllerConfig,
-    ControllerDiff, ControllerMode, ControllerModeStatus, ControllerSnapshot, ControllerState,
-    ErrorCounters, sample_point_to_permille,
+    BitTiming, BitTimingLimits, CapabilitySupport, ChannelCapabilities, ChannelConstraint,
+    ControllerChange, ControllerConfig, ControllerDiff, ControllerMode, ControllerModeStatus,
+    ControllerSnapshot, ControllerState, ErrorCounters, sample_point_to_permille,
 };
 pub use filter::{FilterError, FilterExpr, FilterSet};
 pub use frame::{CanFrame, CanId, Direction, FrameError, FrameKind, IdFormat};

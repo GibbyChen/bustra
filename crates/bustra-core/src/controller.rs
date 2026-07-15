@@ -137,6 +137,81 @@ impl ControllerSnapshot {
     }
 }
 
+/// Backend-independent capabilities and readiness of one opened CAN channel.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChannelCapabilities {
+    pub interface: String,
+    pub driver: Option<String>,
+    pub is_virtual: bool,
+    pub link_up: bool,
+    pub controller_state: ControllerState,
+    pub fd_socket: bool,
+    pub can_fd_capable: bool,
+    pub fd_mode_enabled: bool,
+}
+
+/// A structured reason why a requested channel operation is unavailable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChannelConstraint {
+    CanFdUnsupported,
+    ClassicalSocket,
+    FdModeDisabled,
+    LinkDown,
+    BusOff,
+}
+
+impl ChannelCapabilities {
+    /// Normalizes backend controller facts together with the actual opened socket mode.
+    #[must_use]
+    pub fn from_controller(snapshot: &ControllerSnapshot, fd_socket: bool) -> Self {
+        let virtual_fd = snapshot.is_virtual;
+        Self {
+            interface: snapshot.interface.clone(),
+            driver: snapshot.driver.clone(),
+            is_virtual: snapshot.is_virtual,
+            link_up: snapshot.is_up,
+            controller_state: snapshot.state,
+            fd_socket,
+            can_fd_capable: virtual_fd || snapshot.can_fd_capable,
+            fd_mode_enabled: virtual_fd
+                || snapshot
+                    .mode(ControllerMode::Fd)
+                    .is_some_and(|mode| mode.enabled),
+        }
+    }
+
+    /// Validates whether this channel can create and transmit CAN FD frames.
+    pub fn validate_fd(&self) -> Result<(), ChannelConstraint> {
+        if !self.can_fd_capable {
+            return Err(ChannelConstraint::CanFdUnsupported);
+        }
+        if !self.fd_socket {
+            return Err(ChannelConstraint::ClassicalSocket);
+        }
+        if !self.fd_mode_enabled {
+            return Err(ChannelConstraint::FdModeDisabled);
+        }
+        Ok(())
+    }
+
+    /// Returns link/controller constraints plus the highest-priority CAN FD constraint.
+    #[must_use]
+    pub fn send_constraints(&self, is_fd: bool) -> Vec<ChannelConstraint> {
+        let mut constraints = Vec::new();
+        if !self.link_up {
+            constraints.push(ChannelConstraint::LinkDown);
+        }
+        if self.controller_state == ControllerState::BusOff {
+            constraints.push(ChannelConstraint::BusOff);
+        }
+        if is_fd && let Err(constraint) = self.validate_fd() {
+            constraints.push(constraint);
+        }
+        constraints
+    }
+}
+
 /// Desired controller parameters. Unspecified values are left unchanged.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct ControllerConfig {
@@ -431,5 +506,88 @@ mod tests {
         assert_eq!(diff.changes.len(), 5);
         assert!(diff.changes.iter().any(|change| change.field == "bitrate"));
         assert_eq!(diff.warnings.len(), 1);
+    }
+
+    #[test]
+    fn normalizes_classical_controller_and_reports_send_constraints() {
+        let capabilities = ChannelCapabilities::from_controller(&snapshot(), false);
+
+        assert_eq!(capabilities.interface, "can0");
+        assert_eq!(capabilities.driver.as_deref(), Some("peak_usb"));
+        assert!(!capabilities.can_fd_capable);
+        assert_eq!(
+            capabilities.validate_fd(),
+            Err(ChannelConstraint::CanFdUnsupported)
+        );
+        assert_eq!(
+            capabilities.send_constraints(true),
+            [
+                ChannelConstraint::LinkDown,
+                ChannelConstraint::CanFdUnsupported
+            ]
+        );
+    }
+
+    #[test]
+    fn distinguishes_classical_socket_from_disabled_fd_mode() {
+        let mut controller = snapshot();
+        controller.is_up = true;
+        controller.state = ControllerState::ErrorActive;
+        controller.can_fd_capable = true;
+
+        let classical_socket = ChannelCapabilities::from_controller(&controller, false);
+        assert_eq!(
+            classical_socket.validate_fd(),
+            Err(ChannelConstraint::ClassicalSocket)
+        );
+
+        let fd_socket = ChannelCapabilities::from_controller(&controller, true);
+        assert_eq!(
+            fd_socket.validate_fd(),
+            Err(ChannelConstraint::FdModeDisabled)
+        );
+    }
+
+    #[test]
+    fn accepts_enabled_physical_fd_and_virtual_fd_channels() {
+        let mut physical = snapshot();
+        physical.is_up = true;
+        physical.state = ControllerState::ErrorActive;
+        physical.can_fd_capable = true;
+        physical
+            .modes
+            .iter_mut()
+            .find(|status| status.mode == ControllerMode::Fd)
+            .unwrap()
+            .enabled = true;
+        assert!(
+            ChannelCapabilities::from_controller(&physical, true)
+                .validate_fd()
+                .is_ok()
+        );
+
+        let mut virtual_controller = snapshot();
+        virtual_controller.interface = "vcan0".to_owned();
+        virtual_controller.driver = None;
+        virtual_controller.is_virtual = true;
+        virtual_controller.is_up = true;
+        virtual_controller.state = ControllerState::ErrorActive;
+        let virtual_channel = ChannelCapabilities::from_controller(&virtual_controller, true);
+        assert!(virtual_channel.can_fd_capable);
+        assert!(virtual_channel.fd_mode_enabled);
+        assert!(virtual_channel.validate_fd().is_ok());
+    }
+
+    #[test]
+    fn reports_bus_off_independently_of_fd_capability() {
+        let mut controller = snapshot();
+        controller.is_up = true;
+        controller.state = ControllerState::BusOff;
+        let capabilities = ChannelCapabilities::from_controller(&controller, false);
+
+        assert_eq!(
+            capabilities.send_constraints(false),
+            [ChannelConstraint::BusOff]
+        );
     }
 }
