@@ -2,7 +2,7 @@ use std::{path::PathBuf, time::SystemTime};
 
 use anyhow::{Context, Result};
 use bustra_core::{
-    Bus, CanFrame, Direction, FileLogWriter, FrameKind, SessionHeader, load_project,
+    Bus, CanFrame, Direction, FileLogWriter, FrameKind, SessionHeader, SocketConfig, load_project,
 };
 use bustra_dbc::{Database, DecodedMessage};
 use bustra_socketcan::SocketCanBus;
@@ -16,13 +16,22 @@ struct ResolvedOptions {
     fd: bool,
     dbc: Option<PathBuf>,
     output: Option<PathBuf>,
+    socket: SocketConfig,
 }
 
 pub async fn run(args: TuiArgs) -> Result<()> {
     let options = resolve_options(args)?;
     let database = options.dbc.as_ref().map(Database::load).transpose()?;
-    let mut receiver = SocketCanBus::open(&options.interface, options.fd)?;
-    let sender = SocketCanBus::open_with_loopback(&options.interface, options.fd, false)?;
+    let mut receiver =
+        SocketCanBus::open_with_config(&options.interface, options.fd, &options.socket)?;
+    let sender = SocketCanBus::open_with_config(
+        &options.interface,
+        options.fd,
+        &SocketConfig {
+            local_echo: false,
+            ..options.socket.clone()
+        },
+    )?;
     let mut recorder = options
         .output
         .as_ref()
@@ -143,6 +152,8 @@ fn resolve_options(args: TuiArgs) -> Result<ResolvedOptions> {
         .or_else(|| project_channel.map(|channel| channel.interface.clone()))
         .context("--interface is required when the project has no channels")?;
     let fd = args.fd || project_channel.is_some_and(|channel| channel.fd);
+    let socket =
+        project_channel.map_or_else(SocketConfig::default, |channel| channel.socket.clone());
     let dbc = args.dbc.or_else(|| {
         project
             .as_ref()
@@ -162,6 +173,7 @@ fn resolve_options(args: TuiArgs) -> Result<ResolvedOptions> {
         fd,
         dbc,
         output,
+        socket,
     })
 }
 

@@ -12,13 +12,14 @@ use std::{
 use anyhow::{Context, Result, bail};
 use args::{
     CaptureArgs, Cli, Command, InspectArgs, LinkArgs, LinkCommand, LinkSetArgs, LinkState,
-    PeriodicArgs, ReplayArgs, ReplayDirection, SendArgs,
+    LoopbackArgs, LoopbackCommand, LoopbackMode, LoopbackTestArgs, PeriodicArgs, ReplayArgs,
+    ReplayDirection, SendArgs,
 };
 use bustra_core::{
     BitTiming, BitTimingLimits, Bus, CanFrame, CapabilitySupport, ChannelConfig, ControllerConfig,
     ControllerDiff, ControllerMode, ControllerSnapshot, Direction, FileLogWriter, FilterExpr,
     FilterSet, FrameKind, LogReader, LogRecord, PeriodicSchedule, ProjectConfig, SessionHeader,
-    load_project,
+    SocketConfig, load_project,
 };
 use bustra_dbc::Database;
 use bustra_socketcan::{
@@ -42,6 +43,7 @@ async fn run(cli: Cli) -> Result<()> {
     match cli.command {
         Command::Interfaces { json } => list_interfaces(json),
         Command::Link(args) => link(args),
+        Command::Loopback(args) => loopback(args).await,
         Command::Capture(args) => capture(args).await,
         Command::Send(args) => send(args).await,
         Command::Periodic(args) => periodic(args).await,
@@ -49,6 +51,199 @@ async fn run(cli: Cli) -> Result<()> {
         Command::Replay(args) => replay(args).await,
         Command::Tui(args) => tui_runtime::run(args).await,
     }
+}
+
+async fn loopback(args: LoopbackArgs) -> Result<()> {
+    match args.command {
+        LoopbackCommand::Test(args) => loopback_test(args).await,
+    }
+}
+
+async fn loopback_test(args: LoopbackTestArgs) -> Result<()> {
+    let initial = controller_snapshot(&args.interface)?;
+    match args.mode {
+        LoopbackMode::Virtual if !initial.is_virtual => {
+            bail!(
+                "{} is not a virtual CAN interface; use --mode socket, hardware, or external",
+                args.interface
+            );
+        }
+        LoopbackMode::Hardware if initial.is_virtual => {
+            bail!("hardware loopback requires a physical CAN controller");
+        }
+        LoopbackMode::Hardware if initial.bit_timing.is_none() => {
+            bail!(
+                "hardware loopback requires configured bit timing; run `bustra link set {} --bitrate <BITRATE>` first",
+                args.interface
+            );
+        }
+        _ => {}
+    }
+
+    let original_loopback = initial
+        .mode(ControllerMode::Loopback)
+        .is_some_and(|mode| mode.enabled);
+    if args.mode == LoopbackMode::Hardware {
+        let setup = ControllerConfig {
+            modes: BTreeMap::from([(ControllerMode::Loopback, true)]),
+            up: Some(true),
+            ..ControllerConfig::default()
+        };
+        apply_controller_config(&args.interface, &setup)
+            .context("failed to enter temporary hardware loopback mode")?;
+    }
+
+    let result = perform_loopback_test(&args).await;
+    let restore = if args.mode == LoopbackMode::Hardware {
+        let restore = ControllerConfig {
+            modes: BTreeMap::from([(ControllerMode::Loopback, original_loopback)]),
+            up: Some(initial.is_up),
+            ..ControllerConfig::default()
+        };
+        apply_controller_config(&args.interface, &restore)
+            .context("failed to restore controller after hardware loopback test")
+            .map(|_| ())
+    } else {
+        Ok(())
+    };
+
+    match (result, restore) {
+        (Ok(latencies), Ok(())) => print_loopback_result(&args, &latencies),
+        (Err(test_error), Ok(())) => Err(test_error),
+        (Ok(_), Err(restore_error)) => Err(restore_error),
+        (Err(test_error), Err(restore_error)) => Err(test_error.context(format!(
+            "controller restoration also failed: {restore_error:#}"
+        ))),
+    }
+}
+
+async fn perform_loopback_test(args: &LoopbackTestArgs) -> Result<Vec<Duration>> {
+    let id = args.id.parse().context("invalid loopback probe --id")?;
+    let data = display::parse_data(&args.data)?;
+    let dlc = u8::try_from(data.len()).context("loopback payload is too long")?;
+    let frame = CanFrame::new(
+        now_ns(),
+        None,
+        &args.interface,
+        Direction::Tx,
+        id,
+        FrameKind::Data,
+        args.fd,
+        args.brs,
+        false,
+        dlc,
+        data,
+    )?;
+    let mut latencies = Vec::with_capacity(usize::try_from(args.count).unwrap_or(usize::MAX));
+
+    if args.mode == LoopbackMode::Socket {
+        let config = SocketConfig {
+            local_echo: true,
+            receive_own_messages: true,
+            ..SocketConfig::default()
+        };
+        let mut bus = SocketCanBus::open_with_config(&args.interface, args.fd, &config)?;
+        for _ in 0..args.count {
+            latencies.push(send_and_wait_same(&mut bus, &frame, args.timeout).await?);
+        }
+    } else {
+        let local_echo = args.mode == LoopbackMode::Virtual;
+        let config = SocketConfig {
+            local_echo,
+            receive_own_messages: false,
+            ..SocketConfig::default()
+        };
+        let sender = SocketCanBus::open_with_config(&args.interface, args.fd, &config)?;
+        let mut receiver = SocketCanBus::open_with_config(&args.interface, args.fd, &config)?;
+        for _ in 0..args.count {
+            latencies.push(send_and_wait(&sender, &mut receiver, &frame, args.timeout).await?);
+        }
+    }
+    Ok(latencies)
+}
+
+async fn send_and_wait_same(
+    bus: &mut SocketCanBus,
+    frame: &CanFrame,
+    timeout: Duration,
+) -> Result<Duration> {
+    let started = Instant::now();
+    bus.send(frame).await?;
+    wait_for_probe(bus, frame, timeout).await?;
+    Ok(started.elapsed())
+}
+
+async fn send_and_wait(
+    sender: &SocketCanBus,
+    receiver: &mut SocketCanBus,
+    frame: &CanFrame,
+    timeout: Duration,
+) -> Result<Duration> {
+    let started = Instant::now();
+    sender.send(frame).await?;
+    wait_for_probe(receiver, frame, timeout).await?;
+    Ok(started.elapsed())
+}
+
+async fn wait_for_probe(
+    receiver: &mut SocketCanBus,
+    frame: &CanFrame,
+    timeout: Duration,
+) -> Result<()> {
+    tokio::time::timeout(timeout, async {
+        loop {
+            let received = receiver.receive().await?;
+            if received.id == frame.id
+                && received.kind == frame.kind
+                && received.is_fd == frame.is_fd
+                && received.data == frame.data
+            {
+                return Ok::<_, anyhow::Error>(());
+            }
+        }
+    })
+    .await
+    .with_context(|| {
+        format!(
+            "loopback probe timed out after {}",
+            humantime::format_duration(timeout)
+        )
+    })??;
+    Ok(())
+}
+
+fn print_loopback_result(args: &LoopbackTestArgs, latencies: &[Duration]) -> Result<()> {
+    let total_ns = latencies.iter().map(Duration::as_nanos).sum::<u128>();
+    let average_ns = total_ns / u128::try_from(latencies.len()).unwrap_or(1);
+    let minimum_ns = latencies.iter().map(Duration::as_nanos).min().unwrap_or(0);
+    let maximum_ns = latencies.iter().map(Duration::as_nanos).max().unwrap_or(0);
+    if args.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "interface": args.interface,
+                "mode": format!("{:?}", args.mode).to_lowercase(),
+                "probes": latencies.len(),
+                "minimum_ns": minimum_ns,
+                "average_ns": average_ns,
+                "maximum_ns": maximum_ns,
+            }))?
+        );
+    } else {
+        println!(
+            "loopback {:?} passed: {} probe(s), latency min/avg/max = {}/{}/{}",
+            args.mode,
+            latencies.len(),
+            humantime::format_duration(duration_from_nanos(minimum_ns)),
+            humantime::format_duration(duration_from_nanos(average_ns)),
+            humantime::format_duration(duration_from_nanos(maximum_ns)),
+        );
+    }
+    Ok(())
+}
+
+fn duration_from_nanos(value: u128) -> Duration {
+    Duration::from_nanos(u64::try_from(value).unwrap_or(u64::MAX))
 }
 
 fn link(args: LinkArgs) -> Result<()> {
@@ -379,7 +574,8 @@ fn list_interfaces(json: bool) -> Result<()> {
 
 async fn capture(args: CaptureArgs) -> Result<()> {
     let project = load_cli_project(args.project.as_ref())?;
-    let (interface, project_fd) = resolve_channel(args.interface.clone(), &project, None)?;
+    let (interface, project_fd, socket_config) =
+        resolve_channel(args.interface.clone(), &project, None)?;
     let fd = args.fd || project_fd;
     let filter_values = if args.filters.is_empty() {
         project
@@ -404,7 +600,7 @@ async fn capture(args: CaptureArgs) -> Result<()> {
         })
     });
     let database = dbc_path.as_ref().map(Database::load).transpose()?;
-    let mut bus = SocketCanBus::open(&interface, fd)?;
+    let mut bus = SocketCanBus::open_with_config(&interface, fd, &socket_config)?;
     let mut recorder = output
         .as_ref()
         .map(|path| {
@@ -478,7 +674,8 @@ async fn capture(args: CaptureArgs) -> Result<()> {
 
 async fn send(args: SendArgs) -> Result<()> {
     let project = load_cli_project(args.project.as_ref())?;
-    let (interface, project_fd) = resolve_channel(args.interface.clone(), &project, None)?;
+    let (interface, project_fd, socket_config) =
+        resolve_channel(args.interface.clone(), &project, None)?;
     let dbc_path = args.dbc.clone().or_else(|| {
         project
             .as_ref()
@@ -521,7 +718,7 @@ async fn send(args: SendArgs) -> Result<()> {
         dlc,
         data,
     )?;
-    let bus = SocketCanBus::open(&interface, is_fd)?;
+    let bus = SocketCanBus::open_with_config(&interface, is_fd, &socket_config)?;
     bus.send(&frame).await?;
     if args.json {
         println!("{}", serde_json::to_string(&frame)?);
@@ -538,7 +735,7 @@ async fn periodic(args: PeriodicArgs) -> Result<()> {
         .and_then(|project| project.periodic.first())
         .cloned();
     let preferred_channel = configured.as_ref().map(|frame| frame.channel.as_str());
-    let (interface, project_fd) =
+    let (interface, project_fd, socket_config) =
         resolve_channel(args.interface.clone(), &project, preferred_channel)?;
     let id_text = args
         .id
@@ -578,7 +775,7 @@ async fn periodic(args: PeriodicArgs) -> Result<()> {
         dlc,
         data,
     )?;
-    let bus = SocketCanBus::open(&interface, fd)?;
+    let bus = SocketCanBus::open_with_config(&interface, fd, &socket_config)?;
     let mut schedule = PeriodicSchedule::new(Instant::now(), args.initial_delay, period, count)
         .context("period must be greater than zero")?;
 
@@ -740,7 +937,7 @@ fn resolve_channel(
     explicit_interface: Option<String>,
     project: &Option<ProjectConfig>,
     preferred_name: Option<&str>,
-) -> Result<(String, bool)> {
+) -> Result<(String, bool, SocketConfig)> {
     let channel = project.as_ref().and_then(|project| {
         preferred_name
             .and_then(|name| project.channels.iter().find(|channel| channel.name == name))
@@ -749,7 +946,11 @@ fn resolve_channel(
     let interface = explicit_interface
         .or_else(|| channel.map(|channel| channel.interface.clone()))
         .context("--interface is required when the project has no matching channel")?;
-    Ok((interface, channel.is_some_and(|channel| channel.fd)))
+    Ok((
+        interface,
+        channel.is_some_and(|channel| channel.fd),
+        channel.map_or_else(SocketConfig::default, |channel| channel.socket.clone()),
+    ))
 }
 
 fn parse_filters(values: &[String]) -> Result<FilterSet> {

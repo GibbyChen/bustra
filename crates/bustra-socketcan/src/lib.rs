@@ -15,7 +15,9 @@ use std::{
 };
 
 use async_trait::async_trait;
-use bustra_core::{Bus, BusError, BusStatus, CanFrame, CanId, Direction, FrameKind};
+use bustra_core::{
+    Bus, BusError, BusStatus, CanFrame, CanId, Direction, ErrorFramePolicy, FrameKind, SocketConfig,
+};
 use serde::Serialize;
 use socketcan::{
     CanAnyFrame, CanFdFrame, CanFrame as SocketFrame, EmbeddedFrame, ExtendedId, Id, SocketOptions,
@@ -39,7 +41,7 @@ pub struct SocketCanBus {
 
 impl SocketCanBus {
     pub fn open(interface: impl Into<String>, fd: bool) -> Result<Self, BusError> {
-        Self::open_with_loopback(interface, fd, true)
+        Self::open_with_config(interface, fd, &SocketConfig::default())
     }
 
     /// Opens a channel and controls whether locally sent frames are looped back to other sockets.
@@ -47,6 +49,22 @@ impl SocketCanBus {
         interface: impl Into<String>,
         fd: bool,
         local_loopback: bool,
+    ) -> Result<Self, BusError> {
+        Self::open_with_config(
+            interface,
+            fd,
+            &SocketConfig {
+                local_echo: local_loopback,
+                ..SocketConfig::default()
+            },
+        )
+    }
+
+    /// Opens a channel with explicit per-socket echo, receive-own and error-frame behavior.
+    pub fn open_with_config(
+        interface: impl Into<String>,
+        fd: bool,
+        config: &SocketConfig,
     ) -> Result<Self, BusError> {
         let interface = interface.into();
         let result = if fd {
@@ -58,11 +76,11 @@ impl SocketCanBus {
             interface: interface.clone(),
             reason: open_error_hint(&interface, &error),
         })?;
-        let loopback_result = match &socket {
-            SocketKind::Classic(socket) => socket.set_loopback(local_loopback),
-            SocketKind::Fd(socket) => socket.set_loopback(local_loopback),
-        };
-        loopback_result.map_err(|source| BusError::Io {
+        match &socket {
+            SocketKind::Classic(socket) => configure_socket(socket, config),
+            SocketKind::Fd(socket) => configure_socket(socket, config),
+        }
+        .map_err(|source| BusError::Io {
             interface: interface.clone(),
             source,
         })?;
@@ -77,6 +95,16 @@ impl SocketCanBus {
     #[must_use]
     pub fn interface(&self) -> &str {
         &self.interface
+    }
+}
+
+fn configure_socket<S: SocketOptions>(socket: &S, config: &SocketConfig) -> io::Result<()> {
+    socket.set_loopback(config.local_echo)?;
+    socket.set_recv_own_msgs(config.receive_own_messages)?;
+    socket.set_join_filters(config.join_filters)?;
+    match config.error_frames {
+        ErrorFramePolicy::None => socket.set_error_filter_drop_all(),
+        ErrorFramePolicy::All => socket.set_error_filter_accept_all(),
     }
 }
 

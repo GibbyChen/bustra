@@ -23,6 +23,8 @@ pub enum Command {
     },
     /// Inspect and configure Linux CAN network devices.
     Link(LinkArgs),
+    /// Exercise SocketCAN, virtual, hardware-internal, or external loopback paths.
+    Loopback(LoopbackArgs),
     /// Print frames received from a CAN interface.
     Capture(CaptureArgs),
     /// Send one raw CAN frame.
@@ -35,6 +37,61 @@ pub enum Command {
     Replay(ReplayArgs),
     /// Open the interactive terminal UI.
     Tui(TuiArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct LoopbackArgs {
+    #[command(subcommand)]
+    pub command: LoopbackCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum LoopbackCommand {
+    /// Send a probe frame and wait for the matching looped-back frame.
+    Test(LoopbackTestArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct LoopbackTestArgs {
+    /// SocketCAN interface under test.
+    #[arg(short, long)]
+    pub interface: String,
+    /// Path being tested.
+    #[arg(long, value_enum, default_value_t = LoopbackMode::Socket)]
+    pub mode: LoopbackMode,
+    /// Probe CAN ID.
+    #[arg(long, default_value = "0x7A0")]
+    pub id: String,
+    /// Probe payload.
+    #[arg(long, default_value = "42 55 53 54 52 41")]
+    pub data: String,
+    /// Number of successful round trips required.
+    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u64).range(1..))]
+    pub count: u64,
+    /// Timeout for each probe.
+    #[arg(long, default_value = "1s", value_parser = parse_duration)]
+    pub timeout: Duration,
+    /// Send CAN FD probe frames.
+    #[arg(long)]
+    pub fd: bool,
+    /// Enable CAN FD bit-rate switching.
+    #[arg(long, requires = "fd")]
+    pub brs: bool,
+    /// Emit machine-readable JSON.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum LoopbackMode {
+    /// Kernel local echo back to the sending socket (CAN_RAW_RECV_OWN_MSGS).
+    Socket,
+    /// A vcan interface with separate transmit and receive sockets.
+    Virtual,
+    /// Temporary CAN_CTRLMODE_LOOPBACK on a physical controller.
+    Hardware,
+    /// Local echo disabled; requires an external peer to echo the probe.
+    External,
 }
 
 #[derive(Debug, Args)]
@@ -448,6 +505,30 @@ mod tests {
         assert_eq!(args.loopback, Some(true));
         assert_eq!(args.state, Some(LinkState::Up));
         assert!(args.dry_run);
+    }
+
+    #[test]
+    fn parses_loopback_test_modes() {
+        let cli = Cli::try_parse_from([
+            "bustra",
+            "loopback",
+            "test",
+            "--interface",
+            "vcan0",
+            "--mode",
+            "virtual",
+            "--count",
+            "2",
+        ])
+        .unwrap();
+        let Command::Loopback(LoopbackArgs {
+            command: LoopbackCommand::Test(args),
+        }) = cli.command
+        else {
+            panic!("expected loopback test command");
+        };
+        assert_eq!(args.mode, LoopbackMode::Virtual);
+        assert_eq!(args.count, 2);
     }
 
     #[test]
