@@ -13,7 +13,7 @@ use anyhow::{Context, Result, bail};
 use args::{
     CaptureArgs, Cli, Command, InspectArgs, LinkArgs, LinkCommand, LinkSetArgs, LinkState,
     LoopbackArgs, LoopbackCommand, LoopbackMode, LoopbackTestArgs, PeriodicArgs, ReplayArgs,
-    ReplayDirection, SendArgs,
+    ReplayDirection, RestbusArgs, SendArgs,
 };
 use bustra_core::{
     BitTiming, BitTimingLimits, Bus, CanFrame, CapabilitySupport, ChannelConfig, ControllerConfig,
@@ -47,6 +47,7 @@ async fn run(cli: Cli) -> Result<()> {
         Command::Capture(args) => capture(args).await,
         Command::Send(args) => send(args).await,
         Command::Periodic(args) => periodic(args).await,
+        Command::Restbus(args) => restbus(args).await,
         Command::Inspect(args) => inspect(args),
         Command::Replay(args) => replay(args).await,
         Command::Tui(args) => tui_runtime::run(args).await,
@@ -732,7 +733,7 @@ async fn periodic(args: PeriodicArgs) -> Result<()> {
     let project = load_cli_project(args.project.as_ref())?;
     let configured = project
         .as_ref()
-        .and_then(|project| project.periodic.first())
+        .and_then(|project| project.periodic.iter().find(|frame| frame.enabled))
         .cloned();
     let preferred_channel = configured.as_ref().map(|frame| frame.channel.as_str());
     let (interface, project_fd, socket_config) =
@@ -799,6 +800,155 @@ async fn periodic(args: PeriodicArgs) -> Result<()> {
         schedule.sent(),
         schedule.missed_deadlines()
     );
+    Ok(())
+}
+
+async fn restbus(args: RestbusArgs) -> Result<()> {
+    let project = load_project(&args.project)?;
+    let selected = project
+        .periodic
+        .iter()
+        .filter(|message| message.enabled)
+        .filter(|message| {
+            args.channel
+                .as_ref()
+                .is_none_or(|channel| message.channel == *channel)
+        })
+        .collect::<Vec<_>>();
+    if selected.is_empty() {
+        bail!("project has no enabled periodic messages matching the selection");
+    }
+
+    if args.dry_run {
+        let schedule = selected
+            .iter()
+            .map(|message| {
+                serde_json::json!({
+                    "name": message.name.as_deref().unwrap_or(&message.id),
+                    "channel": message.channel,
+                    "id": message.id,
+                    "period_ms": message.period_ms,
+                    "initial_delay_ms": message.initial_delay_ms,
+                    "count": message.count,
+                    "brs": message.brs,
+                })
+            })
+            .collect::<Vec<_>>();
+        if args.json {
+            println!("{}", serde_json::to_string_pretty(&schedule)?);
+        } else {
+            println!("NAME\tCHANNEL\tID\tPERIOD\tDELAY\tCOUNT");
+            for message in selected {
+                println!(
+                    "{}\t{}\t{}\t{}ms\t{}ms\t{}",
+                    message.name.as_deref().unwrap_or(&message.id),
+                    message.channel,
+                    message.id,
+                    message.period_ms,
+                    message.initial_delay_ms,
+                    message
+                        .count
+                        .map_or_else(|| "unlimited".to_owned(), |count| count.to_string())
+                );
+            }
+        }
+        return Ok(());
+    }
+
+    let mut tasks = tokio::task::JoinSet::new();
+    for message in selected {
+        let channel = project
+            .channels
+            .iter()
+            .find(|channel| channel.name == message.channel)
+            .with_context(|| format!("unknown Restbus channel `{}`", message.channel))?;
+        let id = message
+            .id
+            .parse()
+            .with_context(|| format!("invalid Restbus ID `{}`", message.id))?;
+        let data = display::parse_data(&message.data)?;
+        let dlc = u8::try_from(data.len()).context("Restbus payload is too long")?;
+        let frame = CanFrame::new(
+            now_ns(),
+            None,
+            &channel.interface,
+            Direction::Tx,
+            id,
+            FrameKind::Data,
+            channel.fd,
+            message.brs,
+            false,
+            dlc,
+            data,
+        )?;
+        let label = message.name.clone().unwrap_or_else(|| message.id.clone());
+        let interface = channel.interface.clone();
+        let socket = channel.socket.clone();
+        let initial_delay = Duration::from_millis(message.initial_delay_ms);
+        let period = Duration::from_millis(message.period_ms);
+        let count = message.count;
+        tasks.spawn(async move {
+            let bus = SocketCanBus::open_with_config(&interface, frame.is_fd, &socket)?;
+            let mut schedule = PeriodicSchedule::new(Instant::now(), initial_delay, period, count)
+                .context("Restbus period must be greater than zero")?;
+            while let Some(deadline) = schedule.next_deadline() {
+                tokio::time::sleep_until(deadline.into()).await;
+                let mut frame = frame.clone();
+                frame.timestamp_ns = now_ns();
+                bus.send(&frame).await?;
+                schedule.mark_sent(Instant::now());
+            }
+            Ok::<_, anyhow::Error>((label, schedule.sent(), schedule.missed_deadlines()))
+        });
+    }
+
+    let mut summaries = Vec::new();
+    let mut ctrl_c = Box::pin(tokio::signal::ctrl_c());
+    let stop_after = args.duration.unwrap_or(Duration::from_secs(3_153_600_000));
+    let stop_timer = tokio::time::sleep(stop_after);
+    tokio::pin!(stop_timer);
+    let stop_reason = loop {
+        tokio::select! {
+            signal = &mut ctrl_c => {
+                signal.context("failed to listen for Ctrl-C")?;
+                break Some("interrupt");
+            }
+            () = &mut stop_timer => break Some("duration"),
+            result = tasks.join_next(), if !tasks.is_empty() => {
+                if let Some(result) = result {
+                    summaries.push(result.context("Restbus task panicked")??);
+                }
+                if tasks.is_empty() {
+                    break None;
+                }
+            }
+        }
+    };
+    if stop_reason.is_some() {
+        tasks.abort_all();
+        while tasks.join_next().await.is_some() {}
+    }
+
+    if args.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "stop_reason": stop_reason,
+                "completed": summaries.iter().map(|(name, sent, missed)| serde_json::json!({
+                    "name": name,
+                    "sent": sent,
+                    "missed_deadlines": missed,
+                })).collect::<Vec<_>>(),
+            }))?
+        );
+    } else {
+        if let Some(reason) = stop_reason {
+            println!("Restbus stopped by {reason}; active tasks were cancelled");
+        }
+        for (name, sent, missed) in summaries {
+            println!("{name}: sent={sent} missed-deadlines={missed}");
+        }
+    }
     Ok(())
 }
 

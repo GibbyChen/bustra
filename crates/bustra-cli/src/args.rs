@@ -31,12 +31,33 @@ pub enum Command {
     Send(SendArgs),
     /// Send a raw CAN frame periodically.
     Periodic(PeriodicArgs),
+    /// Run every enabled periodic message in a project as a Restbus simulation.
+    Restbus(RestbusArgs),
     /// Inspect a Bustra JSONL log without a CAN interface.
     Inspect(InspectArgs),
     /// Replay frames from a Bustra JSONL log.
     Replay(ReplayArgs),
     /// Open the interactive terminal UI.
     Tui(TuiArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct RestbusArgs {
+    /// YAML project containing channels and periodic messages.
+    #[arg(short, long)]
+    pub project: PathBuf,
+    /// Run only messages assigned to this project channel name.
+    #[arg(long)]
+    pub channel: Option<String>,
+    /// Stop the entire simulation after this duration.
+    #[arg(long, value_parser = parse_duration)]
+    pub duration: Option<Duration>,
+    /// Validate and print the schedule without opening CAN interfaces.
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Emit machine-readable JSON summary.
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Debug, Args)]

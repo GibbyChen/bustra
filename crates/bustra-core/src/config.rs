@@ -91,10 +91,25 @@ impl ProjectConfig {
             }
         }
         for periodic in &self.periodic {
+            if !periodic.enabled {
+                continue;
+            }
             if !names.contains(periodic.channel.as_str()) {
                 return Err(ConfigError::Validation(format!(
                     "periodic frame `{}` references unknown channel `{}`",
                     periodic.id, periodic.channel
+                )));
+            }
+            if periodic.brs
+                && self
+                    .channels
+                    .iter()
+                    .find(|channel| channel.name == periodic.channel)
+                    .is_none_or(|channel| !channel.fd)
+            {
+                return Err(ConfigError::Validation(format!(
+                    "periodic frame `{}` enables BRS on a non-FD channel",
+                    periodic.id
                 )));
             }
             if periodic.period_ms == 0 {
@@ -225,12 +240,20 @@ impl Default for RecordingConfig {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PeriodicFrameConfig {
+    #[serde(default)]
+    pub name: Option<String>,
     pub channel: String,
     pub id: String,
     pub data: String,
     pub period_ms: u64,
     #[serde(default)]
+    pub initial_delay_ms: u64,
+    #[serde(default)]
     pub count: Option<u64>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub brs: bool,
 }
 
 pub fn parse_project(input: &str) -> Result<ProjectConfig, ConfigError> {
