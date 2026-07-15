@@ -24,6 +24,8 @@ use tokio::sync::mpsc;
 
 use crate::{args::TuiArgs, display};
 
+const SOCKET_RECONNECT_DELAY: Duration = Duration::from_secs(1);
+
 struct ResolvedOptions {
     interface: String,
     fd: bool,
@@ -49,9 +51,9 @@ pub async fn run(args: TuiArgs) -> Result<()> {
         )
     })?;
     let channel = channel_view(&controller, options.fd, options.socket.local_echo);
-    let mut receiver =
-        SocketCanBus::open_with_config(&options.interface, options.fd, &options.socket)?;
-    let sender = SocketCanBus::open_with_config(&options.interface, options.fd, &options.socket)?;
+    let (initial_receiver, initial_sender) = open_runtime_sockets(&options)?;
+    let mut receiver = Some(initial_receiver);
+    let mut sender = Some(initial_sender);
     let mut recorder = options
         .output
         .as_ref()
@@ -100,6 +102,7 @@ pub async fn run(args: TuiArgs) -> Result<()> {
     let mut dropped_events = 0_u64;
     let mut ui_finished = None;
     let mut active_schedules = HashMap::<u64, ActiveSchedule>::new();
+    let mut reconnect_at = None;
 
     loop {
         let next_deadline = active_schedules
@@ -116,7 +119,7 @@ pub async fn run(args: TuiArgs) -> Result<()> {
                     Some(UserCommand::Send(request)) => {
                         transmit(
                             &options,
-                            &sender,
+                            sender.as_ref(),
                             &request,
                             database.as_ref(),
                             &mut recorder,
@@ -152,20 +155,36 @@ pub async fn run(args: TuiArgs) -> Result<()> {
                         publish_controller_refresh(&event_sender, &options).await;
                     }
                     Some(UserCommand::ControllerApply(config)) => {
+                        receiver = None;
+                        sender = None;
+                        reconnect_at = None;
                         let interface = options.interface.clone();
                         let result = tokio::task::spawn_blocking(move || {
                             apply_controller_from_tui(&interface, &config)
                         })
                         .await;
+                        let reopen_error = match open_runtime_sockets(&options) {
+                            Ok((new_receiver, new_sender)) => {
+                                receiver = Some(new_receiver);
+                                sender = Some(new_sender);
+                                None
+                            }
+                            Err(error) => {
+                                reconnect_at = Some(Instant::now() + SOCKET_RECONNECT_DELAY);
+                                Some(format!("{error:#}"))
+                            }
+                        };
                         match result {
                             Ok(Ok(applied)) => {
-                                let _ = event_sender
-                                    .send(RuntimeEvent::Channel(channel_view(
-                                        &applied.snapshot,
-                                        options.fd,
-                                        options.socket.local_echo,
-                                    )))
-                                    .await;
+                                if reopen_error.is_none() {
+                                    let _ = event_sender
+                                        .send(RuntimeEvent::Channel(channel_view(
+                                            &applied.snapshot,
+                                            options.fd,
+                                            options.socket.local_echo,
+                                        )))
+                                        .await;
+                                }
                                 let _ = event_sender
                                     .send(RuntimeEvent::ControllerApplied {
                                         snapshot: applied.snapshot,
@@ -173,20 +192,33 @@ pub async fn run(args: TuiArgs) -> Result<()> {
                                         warnings: applied.warnings,
                                     })
                                     .await;
+                                if let Some(error) = reopen_error {
+                                    let _ = event_sender
+                                        .send(RuntimeEvent::ControllerError(format!(
+                                            "controller settings were applied, but CAN socket recovery failed: {error}; retrying in 1 second"
+                                        )))
+                                        .await;
+                                }
                             }
                             Ok(Err(error)) => {
                                 publish_controller_refresh(&event_sender, &options).await;
+                                let recovery = reopen_error.as_deref().map_or_else(String::new, |reopen| {
+                                    format!("; CAN socket recovery also failed: {reopen}; retrying in 1 second")
+                                });
                                 let _ = event_sender
                                     .send(RuntimeEvent::ControllerError(format!(
-                                        "controller apply failed: {error:#}"
+                                        "controller apply failed: {error:#}{recovery}"
                                     )))
                                     .await;
                             }
                             Err(error) => {
                                 publish_controller_refresh(&event_sender, &options).await;
+                                let recovery = reopen_error.as_deref().map_or_else(String::new, |reopen| {
+                                    format!("; CAN socket recovery also failed: {reopen}; retrying in 1 second")
+                                });
                                 let _ = event_sender
                                     .send(RuntimeEvent::ControllerError(format!(
-                                        "controller apply task failed: {error}"
+                                        "controller apply task failed: {error}{recovery}"
                                     )))
                                     .await;
                             }
@@ -214,7 +246,7 @@ pub async fn run(args: TuiArgs) -> Result<()> {
                     };
                     let sent = transmit(
                         &options,
-                        &sender,
+                        sender.as_ref(),
                         &request,
                         database.as_ref(),
                         &mut recorder,
@@ -261,7 +293,25 @@ pub async fn run(args: TuiArgs) -> Result<()> {
                     }
                 }
             }
-            result = receiver.receive() => {
+            () = wait_for_deadline(reconnect_at) => {
+                match open_runtime_sockets(&options) {
+                    Ok((new_receiver, new_sender)) => {
+                        receiver = Some(new_receiver);
+                        sender = Some(new_sender);
+                        reconnect_at = None;
+                        publish_controller_refresh(&event_sender, &options).await;
+                    }
+                    Err(error) => {
+                        reconnect_at = Some(Instant::now() + SOCKET_RECONNECT_DELAY);
+                        let _ = event_sender
+                            .send(RuntimeEvent::Error(format!(
+                                "CAN socket reconnect failed: {error:#}; retrying in 1 second"
+                            )))
+                            .await;
+                    }
+                }
+            }
+            result = receive_next(receiver.as_mut()) => {
                 match result {
                     Ok(frame) => {
                         if let Some(recorder) = &mut recorder {
@@ -278,8 +328,14 @@ pub async fn run(args: TuiArgs) -> Result<()> {
                         }
                     }
                     Err(error) => {
-                        let _ = event_sender.send(RuntimeEvent::Error(error.to_string())).await;
-                        break;
+                        receiver = None;
+                        sender = None;
+                        reconnect_at = Some(Instant::now() + SOCKET_RECONNECT_DELAY);
+                        let _ = event_sender
+                            .send(RuntimeEvent::Error(format!(
+                                "CAN receive failed: {error:#}; reconnecting in 1 second"
+                            )))
+                            .await;
                     }
                 }
             }
@@ -297,6 +353,26 @@ pub async fn run(args: TuiArgs) -> Result<()> {
         eprintln!("recorded {} frame(s)", summary.frames);
     }
     Ok(())
+}
+
+fn open_runtime_sockets(options: &ResolvedOptions) -> Result<(SocketCanBus, SocketCanBus)> {
+    let receiver = SocketCanBus::open_with_config(&options.interface, options.fd, &options.socket)
+        .with_context(|| {
+            format!(
+                "failed to open TUI receive socket on `{}`",
+                options.interface
+            )
+        })?;
+    let sender = SocketCanBus::open_with_config(&options.interface, options.fd, &options.socket)
+        .with_context(|| format!("failed to open TUI send socket on `{}`", options.interface))?;
+    Ok((receiver, sender))
+}
+
+async fn receive_next(receiver: Option<&mut SocketCanBus>) -> Result<CanFrame> {
+    match receiver {
+        Some(receiver) => receiver.receive().await.map_err(anyhow::Error::new),
+        None => pending::<Result<CanFrame>>().await,
+    }
 }
 
 async fn start_periodic(
@@ -367,7 +443,7 @@ async fn start_periodic(
 #[allow(clippy::too_many_arguments)]
 async fn transmit(
     options: &ResolvedOptions,
-    sender: &SocketCanBus,
+    sender: Option<&SocketCanBus>,
     request: &SendRequest,
     database: Option<&Database>,
     recorder: &mut Option<FileLogWriter>,
@@ -396,6 +472,16 @@ async fn transmit(
             return Ok(false);
         }
     }
+    let Some(sender) = sender else {
+        send_failure(
+            events,
+            request.entry_id,
+            Some("CAN channel is reconnecting; try again after recovery".to_owned()),
+            Vec::new(),
+        )
+        .await;
+        return Ok(false);
+    };
     if let Err(error) = sender.send(&frame).await {
         let refreshed = refresh_channel(options);
         let constraints = refreshed.as_ref().map_or_else(Vec::new, |channel| {
@@ -788,6 +874,61 @@ periodic:
                 missed_deadlines: 0,
                 error: None,
             }
+        );
+    }
+
+    #[tokio::test]
+    async fn disconnected_receiver_stays_pending_instead_of_ending_runtime() {
+        let result = tokio::time::timeout(Duration::from_millis(10), receive_next(None)).await;
+
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn send_while_reconnecting_reports_failure_without_a_socket() {
+        let options = ResolvedOptions {
+            interface: "bustra-test-missing0".to_owned(),
+            fd: false,
+            dbc: None,
+            output: None,
+            socket: SocketConfig::default(),
+            plot: PlotConfig::default(),
+            send_messages: Vec::new(),
+        };
+        let request = SendRequest {
+            entry_id: 17,
+            id: "0x123".to_owned(),
+            data: "01 02".to_owned(),
+            is_fd: false,
+            bit_rate_switch: false,
+        };
+        let (events, mut event_receiver) = mpsc::channel(4);
+        let mut recorder = None;
+        let mut dropped_events = 0;
+
+        let sent = transmit(
+            &options,
+            None,
+            &request,
+            None,
+            &mut recorder,
+            &events,
+            &mut dropped_events,
+            true,
+        )
+        .await
+        .unwrap();
+
+        assert!(!sent);
+        let Some(RuntimeEvent::SendError(failure)) = event_receiver.recv().await else {
+            panic!("expected reconnecting send failure");
+        };
+        assert_eq!(failure.entry_id, Some(17));
+        assert!(
+            failure
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("reconnecting"))
         );
     }
 
