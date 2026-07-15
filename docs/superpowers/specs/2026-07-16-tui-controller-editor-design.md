@@ -66,7 +66,8 @@ Timing 项严格由快照能力控制：
 
 ### bustra-socketcan
 
-- 继续负责 `controller_snapshot`、`apply_controller_config` 和条件性 BUS-OFF restart。
+- 继续负责 `controller_snapshot`、`apply_controller_config`，并提供 BUS-OFF restart 原语；
+  是否需要自动 restart 由 runtime 根据 Apply 后状态决定。
 - Apply 保持“必要时 DOWN、应用、恢复目标状态”的现有行为。
 
 ### bustra-cli runtime

@@ -2,11 +2,14 @@ use std::{path::PathBuf, time::SystemTime};
 
 use anyhow::{Context, Result};
 use bustra_core::{
-    Bus, CanFrame, ChannelCapabilities, Direction, FileLogWriter, FrameKind, SessionHeader,
+    Bus, CanFrame, ChannelCapabilities, ControllerConfig, ControllerEditCapabilities,
+    ControllerSnapshot, ControllerState, Direction, FileLogWriter, FrameKind, SessionHeader,
     SocketConfig, load_project,
 };
 use bustra_dbc::{Database, DecodedMessage};
-use bustra_socketcan::{SocketCanBus, controller_snapshot};
+use bustra_socketcan::{
+    SocketCanBus, apply_controller_config, controller_snapshot, restart_controller,
+};
 use bustra_tui::{
     ChannelView, DecodedMessageView, DecodedSignalView, PlotConfig, RuntimeEvent, SendFailureView,
     SendRequest, UserCommand,
@@ -63,6 +66,10 @@ pub async fn run(args: TuiArgs) -> Result<()> {
         .send(RuntimeEvent::Channel(channel))
         .await
         .context("TUI event channel closed during channel setup")?;
+    event_sender
+        .send(RuntimeEvent::ControllerSnapshot(controller))
+        .await
+        .context("TUI event channel closed during controller setup")?;
     event_sender
         .send(RuntimeEvent::Status {
             dropped_events: 0,
@@ -147,6 +154,50 @@ pub async fn run(args: TuiArgs) -> Result<()> {
                             }
                         }
                     }
+                    Some(UserCommand::ControllerRefresh) => {
+                        publish_controller_refresh(&event_sender, &options).await;
+                    }
+                    Some(UserCommand::ControllerApply(config)) => {
+                        let interface = options.interface.clone();
+                        let result = tokio::task::spawn_blocking(move || {
+                            apply_controller_from_tui(&interface, &config)
+                        })
+                        .await;
+                        match result {
+                            Ok(Ok(applied)) => {
+                                let _ = event_sender
+                                    .send(RuntimeEvent::Channel(channel_view(
+                                        &applied.snapshot,
+                                        options.fd,
+                                        options.socket.local_echo,
+                                    )))
+                                    .await;
+                                let _ = event_sender
+                                    .send(RuntimeEvent::ControllerApplied {
+                                        snapshot: applied.snapshot,
+                                        changes: applied.changes,
+                                        warnings: applied.warnings,
+                                    })
+                                    .await;
+                            }
+                            Ok(Err(error)) => {
+                                publish_controller_refresh(&event_sender, &options).await;
+                                let _ = event_sender
+                                    .send(RuntimeEvent::ControllerError(format!(
+                                        "controller apply failed: {error:#}"
+                                    )))
+                                    .await;
+                            }
+                            Err(error) => {
+                                publish_controller_refresh(&event_sender, &options).await;
+                                let _ = event_sender
+                                    .send(RuntimeEvent::ControllerError(format!(
+                                        "controller apply task failed: {error}"
+                                    )))
+                                    .await;
+                            }
+                        }
+                    }
                     Some(UserCommand::Quit) | None => break,
                 }
             }
@@ -188,11 +239,67 @@ pub async fn run(args: TuiArgs) -> Result<()> {
     Ok(())
 }
 
-fn channel_view(
-    snapshot: &bustra_core::ControllerSnapshot,
-    fd_socket: bool,
-    local_echo: bool,
-) -> ChannelView {
+struct AppliedController {
+    snapshot: ControllerSnapshot,
+    changes: usize,
+    warnings: Vec<String>,
+}
+
+fn apply_controller_from_tui(
+    interface: &str,
+    config: &ControllerConfig,
+) -> Result<AppliedController> {
+    let before = controller_snapshot(interface)?;
+    ControllerEditCapabilities::from_controller(&before)
+        .validate_config(&before, config)
+        .map_err(anyhow::Error::new)?;
+    let report = apply_controller_config(interface, config)?;
+    let changes = report.diff.changes.len();
+    let warnings = report.diff.warnings;
+    let snapshot = if should_auto_restart(config, &report.after) {
+        restart_controller(interface).context("automatic BUS-OFF restart after apply failed")?
+    } else {
+        report.after
+    };
+    Ok(AppliedController {
+        snapshot,
+        changes,
+        warnings,
+    })
+}
+
+fn should_auto_restart(config: &ControllerConfig, snapshot: &ControllerSnapshot) -> bool {
+    config.up != Some(false) && snapshot.state == ControllerState::BusOff
+}
+
+async fn publish_controller_refresh(
+    events: &mpsc::Sender<RuntimeEvent>,
+    options: &ResolvedOptions,
+) {
+    match controller_snapshot(&options.interface) {
+        Ok(snapshot) => {
+            let _ = events
+                .send(RuntimeEvent::Channel(channel_view(
+                    &snapshot,
+                    options.fd,
+                    options.socket.local_echo,
+                )))
+                .await;
+            let _ = events
+                .send(RuntimeEvent::ControllerSnapshot(snapshot))
+                .await;
+        }
+        Err(error) => {
+            let _ = events
+                .send(RuntimeEvent::ControllerError(format!(
+                    "controller refresh failed: {error}"
+                )))
+                .await;
+        }
+    }
+}
+
+fn channel_view(snapshot: &ControllerSnapshot, fd_socket: bool, local_echo: bool) -> ChannelView {
     ChannelView {
         capabilities: ChannelCapabilities::from_controller(snapshot, fd_socket),
         local_echo,
@@ -330,7 +437,7 @@ fn now_ns() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bustra_core::CanId;
+    use bustra_core::{CanId, ControllerMode};
 
     #[test]
     fn builds_valid_raw_send_frames() {
@@ -363,5 +470,51 @@ mod tests {
             })
             .is_err()
         );
+    }
+
+    #[test]
+    fn automatic_restart_only_targets_non_down_bus_off_apply() {
+        let mut snapshot = ControllerSnapshot {
+            interface: "can0".to_owned(),
+            index: 1,
+            driver: None,
+            parent_bus: None,
+            parent_device: None,
+            is_virtual: false,
+            is_up: true,
+            mtu: Some(16),
+            state: ControllerState::BusOff,
+            clock_hz: None,
+            restart_ms: Some(100),
+            bit_timing: None,
+            bit_timing_limits: None,
+            data_bit_timing: None,
+            data_bit_timing_limits: None,
+            error_counters: None,
+            termination_ohms: None,
+            can_fd_capable: false,
+            modes: ControllerMode::ALL
+                .into_iter()
+                .map(|mode| bustra_core::ControllerModeStatus {
+                    mode,
+                    enabled: false,
+                    support: bustra_core::CapabilitySupport::Unknown,
+                })
+                .collect(),
+        };
+        assert!(should_auto_restart(&ControllerConfig::default(), &snapshot));
+        assert!(!should_auto_restart(
+            &ControllerConfig {
+                up: Some(false),
+                ..ControllerConfig::default()
+            },
+            &snapshot
+        ));
+
+        snapshot.state = ControllerState::ErrorActive;
+        assert!(!should_auto_restart(
+            &ControllerConfig::default(),
+            &snapshot
+        ));
     }
 }

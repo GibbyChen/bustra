@@ -152,6 +152,8 @@ bustra tui --project examples/project.yaml --history-samples 10000 --plot-window
 - Plots 页 `Up`/`Down` 选信号，`+`/`-` 调整时间窗，`a` 切换 autoscale/包含零点。
 - `i`/`d`：在 Send 页编辑 ID/数据。
 - `f`/`b`：在 Send 页切换 CAN FD/BRS；`s` 发送。
+- Controller 页 `Up`/`Down` 选择属性，`Enter`/`e` 编辑，`Space` 切换布尔值，`a` 预览并
+  确认 Apply，`r` 刷新，`x` 丢弃草稿。
 - `?`：帮助；`q` 或 `Ctrl-C`：退出。
 
 Send 和 Status 页面会显示实际目标接口、驱动、链路/控制器状态、socket 模式、FD 能力、
@@ -159,6 +161,12 @@ FD controller mode 及 local echo 状态。Send 页按 `f` 切换到 FD 前会�
 socket 和 controller FD mode；不满足条件时保持 Classical CAN 并直接显示原因。发送失败时
 Send 页保留内核原始错误，并针对接口 DOWN、BUS-OFF 和 FD 配置不匹配给出诊断提示；发送
 前已能确认的阻塞状态由 Core 校验直接拒绝，不再调用无效的 SocketCAN send。
+
+Controller 页根据驱动报告的能力开放 nominal/data timing、终端电阻和 controller modes。
+Apply 会展示 diff 和需要临时 DOWN 的字段，确认后应用设置并恢复目标链路状态；没有独立的
+Restart 操作，Apply 后若控制器仍为 BUS-OFF 会自动恢复。Apply 期间允许接收和绘图暂停。
+修改真实接口需要 `CAP_NET_ADMIN`，TUI 不会自动调用 `sudo`。FD controller mode 与当前
+Socket 模式相互独立，修改 FD mode 后如需发送 FD 帧，仍须使用 `channel.fd: true` 重启 TUI。
 
 `examples/project.yaml` 固定用于 `vcan0` 仿真；连接 PCAN 时请使用
 `examples/pcan-classic.yaml`，或通过 `--interface can0` 显式覆盖接口。

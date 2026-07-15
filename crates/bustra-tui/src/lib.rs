@@ -1,10 +1,12 @@
 //! Terminal user interface for Bustra.
 
+mod controller_editor;
+
 use std::{collections::VecDeque, io, time::Duration};
 
 use bustra_core::{
-    CanFrame, CanId, ChannelCapabilities, ChannelConstraint, ControllerState, Direction,
-    FrameStatistics,
+    CanFrame, CanId, ChannelCapabilities, ChannelConstraint, ControllerConfig, ControllerSnapshot,
+    ControllerState, Direction, FrameStatistics,
 };
 use crossterm::event::{Event, EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use futures_util::StreamExt;
@@ -20,8 +22,19 @@ use ratatui::{
 };
 use tokio::sync::mpsc;
 
+use controller_editor::{ControllerAction, ControllerEditor, ControllerKeyResult};
+
 const TRACE_CAPACITY: usize = 2_000;
-const TABS: [&str; 6] = ["Trace", "Messages", "Signals", "Plots", "Send", "Status"];
+const CONTROLLER_TAB: usize = 5;
+const TABS: [&str; 7] = [
+    "Trace",
+    "Messages",
+    "Signals",
+    "Plots",
+    "Send",
+    "Controller",
+    "Status",
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PlotConfig {
@@ -80,6 +93,13 @@ pub enum RuntimeEvent {
     },
     Error(String),
     SendError(SendFailureView),
+    ControllerSnapshot(ControllerSnapshot),
+    ControllerApplied {
+        snapshot: ControllerSnapshot,
+        changes: usize,
+        warnings: Vec<String>,
+    },
+    ControllerError(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -90,9 +110,11 @@ pub struct SendRequest {
     pub bit_rate_switch: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum UserCommand {
     Send(SendRequest),
+    ControllerRefresh,
+    ControllerApply(ControllerConfig),
     Quit,
 }
 
@@ -153,6 +175,7 @@ struct App {
     last_error: Option<String>,
     channel: Option<ChannelView>,
     last_send_error: Option<String>,
+    controller_editor: ControllerEditor,
 }
 
 impl Default for App {
@@ -188,6 +211,7 @@ impl App {
             last_error: None,
             channel: None,
             last_send_error: None,
+            controller_editor: ControllerEditor::default(),
         }
     }
 
@@ -210,6 +234,20 @@ impl App {
             RuntimeEvent::SendError(failure) => {
                 let error = format_send_failure(&failure, self.channel.as_ref());
                 self.last_send_error = Some(error.clone());
+                self.last_error = Some(error);
+            }
+            RuntimeEvent::ControllerSnapshot(snapshot) => {
+                self.controller_editor.set_snapshot(snapshot);
+            }
+            RuntimeEvent::ControllerApplied {
+                snapshot,
+                changes,
+                warnings,
+            } => {
+                self.controller_editor.applied(snapshot, changes, &warnings);
+            }
+            RuntimeEvent::ControllerError(error) => {
+                self.controller_editor.operation_error(error.clone());
                 self.last_error = Some(error);
             }
         }
@@ -287,11 +325,17 @@ impl App {
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
             return Some(UserCommand::Quit);
         }
+        if key.code == KeyCode::Char('q') {
+            return Some(UserCommand::Quit);
+        }
         if let Some(editor) = self.editor {
             return self.handle_editor_key(editor, key.code);
         }
+        if self.tab == CONTROLLER_TAB && self.controller_editor.has_modal() {
+            let result = self.controller_editor.handle_key(key.code);
+            return controller_command(result);
+        }
         match key.code {
-            KeyCode::Char('q') => Some(UserCommand::Quit),
             KeyCode::Tab => {
                 self.tab = (self.tab + 1) % TABS.len();
                 None
@@ -299,6 +343,17 @@ impl App {
             KeyCode::BackTab => {
                 self.tab = (self.tab + TABS.len() - 1) % TABS.len();
                 None
+            }
+            KeyCode::Char('?') => {
+                self.show_help = !self.show_help;
+                None
+            }
+            KeyCode::Esc => {
+                self.show_help = false;
+                None
+            }
+            key if self.tab == CONTROLLER_TAB => {
+                controller_command(self.controller_editor.handle_key(key))
             }
             KeyCode::Char(' ') => {
                 if self.paused_trace.is_some() {
@@ -310,14 +365,6 @@ impl App {
             }
             KeyCode::Char('/') => {
                 self.editor = Some(Editor::Search);
-                None
-            }
-            KeyCode::Char('?') => {
-                self.show_help = !self.show_help;
-                None
-            }
-            KeyCode::Esc => {
-                self.show_help = false;
                 None
             }
             KeyCode::Up => {
@@ -459,6 +506,7 @@ impl App {
             2 => self.render_signals(frame, layout[1]),
             3 => self.render_plots(frame, layout[1]),
             4 => self.render_send(frame, layout[1]),
+            CONTROLLER_TAB => self.controller_editor.render(frame, layout[1]),
             _ => self.render_status(frame, layout[1]),
         }
         let mode = self.editor.map_or_else(
@@ -868,12 +916,24 @@ impl App {
         frame.render_widget(Clear, area);
         frame.render_widget(
             Paragraph::new(
-                "Global\n  q / Ctrl-C  Quit\n  Tab          Next view\n  Shift-Tab    Previous view\n  /            Edit search\n  Space        Pause/resume Trace presentation\n  ? / Esc      Toggle help\n\nPlots view\n  Up / Down    Select signal\n  + / -        Change time window\n  a            Toggle autoscale/include-zero\n\nSend view\n  i            Edit CAN ID\n  d            Edit hexadecimal data\n  f            Toggle CAN FD\n  b            Toggle BRS\n  s            Send frame",
+                "Global\n  q / Ctrl-C  Quit\n  Tab          Next view\n  Shift-Tab    Previous view\n  /            Edit search\n  Space        Pause/resume Trace presentation\n  ? / Esc      Toggle help\n\nPlots view\n  Up / Down    Select signal\n  + / -        Change time window\n  a            Toggle autoscale/include-zero\n\nSend view\n  i / d        Edit CAN ID / data\n  f / b        Toggle CAN FD / BRS\n  s            Send frame\n\nController view\n  Up / Down    Select property\n  Enter / e    Edit value\n  Space        Toggle boolean\n  a            Preview/apply\n  r / x        Refresh/discard draft",
             )
             .alignment(Alignment::Left)
             .block(Block::default().borders(Borders::ALL).title(" Help ")),
             area,
         );
+    }
+}
+
+fn controller_command(result: ControllerKeyResult) -> Option<UserCommand> {
+    match result {
+        ControllerKeyResult::Ignored | ControllerKeyResult::Handled => None,
+        ControllerKeyResult::Action(ControllerAction::Refresh) => {
+            Some(UserCommand::ControllerRefresh)
+        }
+        ControllerKeyResult::Action(ControllerAction::Apply(config)) => {
+            Some(UserCommand::ControllerApply(config))
+        }
     }
 }
 
@@ -1119,6 +1179,30 @@ mod tests {
         }
     }
 
+    fn test_controller() -> ControllerSnapshot {
+        ControllerSnapshot {
+            interface: "vcan0".to_owned(),
+            index: 1,
+            driver: Some("vcan".to_owned()),
+            parent_bus: None,
+            parent_device: None,
+            is_virtual: true,
+            is_up: true,
+            mtu: Some(72),
+            state: ControllerState::ErrorActive,
+            clock_hz: None,
+            restart_ms: None,
+            bit_timing: None,
+            bit_timing_limits: None,
+            data_bit_timing: None,
+            data_bit_timing_limits: None,
+            error_counters: None,
+            termination_ohms: None,
+            can_fd_capable: true,
+            modes: Vec::new(),
+        }
+    }
+
     #[test]
     fn pause_freezes_trace_but_keeps_statistics_current() {
         let mut app = App::default();
@@ -1128,6 +1212,26 @@ mod tests {
         assert_eq!(app.paused_trace.as_ref().unwrap().len(), 1);
         assert_eq!(app.trace.len(), 2);
         assert_eq!(app.statistics.snapshot()[0].1.count, 2);
+    }
+
+    #[test]
+    fn controller_space_edits_link_instead_of_pausing_trace() {
+        let mut app = App {
+            tab: CONTROLLER_TAB,
+            ..App::default()
+        };
+        app.apply_runtime_event(RuntimeEvent::ControllerSnapshot(test_controller()));
+
+        assert_eq!(app.handle_key(key(KeyCode::Char(' '))), None);
+        assert!(app.paused_trace.is_none());
+        assert_eq!(app.handle_key(key(KeyCode::Char('a'))), None);
+        assert_eq!(
+            app.handle_key(key(KeyCode::Char('y'))),
+            Some(UserCommand::ControllerApply(ControllerConfig {
+                up: Some(false),
+                ..ControllerConfig::default()
+            }))
+        );
     }
 
     #[test]

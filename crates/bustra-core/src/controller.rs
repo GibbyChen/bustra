@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
+use thiserror::Error;
 
 /// A Linux CAN controller mode exposed by SocketCAN netlink.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -135,6 +136,166 @@ impl ControllerSnapshot {
     pub fn mode(&self, mode: ControllerMode) -> Option<&ControllerModeStatus> {
         self.modes.iter().find(|status| status.mode == mode)
     }
+}
+
+/// Which controller settings may be edited for a specific hardware snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControllerEditCapabilities {
+    pub nominal_timing: CapabilitySupport,
+    pub data_timing: CapabilitySupport,
+    pub restart_ms: CapabilitySupport,
+    pub termination: CapabilitySupport,
+    pub modes: BTreeMap<ControllerMode, CapabilitySupport>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum ControllerEditError {
+    #[error("{0}")]
+    InvalidConfig(String),
+    #[error("controller setting `{field}` is unsupported")]
+    UnsupportedField { field: &'static str },
+    #[error("controller mode `{mode}` is unsupported")]
+    UnsupportedMode { mode: &'static str },
+    #[error("{field} {value} exceeds controller maximum {maximum}")]
+    SjwTooLarge {
+        field: &'static str,
+        value: u32,
+        maximum: u32,
+    },
+    #[error("data timing requires controller FD mode to be enabled")]
+    DataTimingRequiresFd,
+    #[error("FD non-ISO mode requires controller FD mode to be enabled")]
+    FdNonIsoRequiresFd,
+}
+
+impl ControllerEditCapabilities {
+    #[must_use]
+    pub fn from_controller(snapshot: &ControllerSnapshot) -> Self {
+        let restart_ms = if snapshot.restart_ms.is_some() {
+            CapabilitySupport::Supported
+        } else if snapshot.is_virtual {
+            CapabilitySupport::Unsupported
+        } else {
+            CapabilitySupport::Unknown
+        };
+        Self {
+            nominal_timing: support(snapshot.bit_timing_limits.is_some()),
+            data_timing: support(
+                snapshot.can_fd_capable && snapshot.data_bit_timing_limits.is_some(),
+            ),
+            restart_ms,
+            termination: support(snapshot.termination_ohms.is_some()),
+            modes: ControllerMode::ALL
+                .into_iter()
+                .map(|mode| {
+                    let support = snapshot
+                        .mode(mode)
+                        .map_or(CapabilitySupport::Unsupported, |status| status.support);
+                    (mode, support)
+                })
+                .collect(),
+        }
+    }
+
+    #[must_use]
+    pub fn mode(&self, mode: ControllerMode) -> CapabilitySupport {
+        self.modes
+            .get(&mode)
+            .copied()
+            .unwrap_or(CapabilitySupport::Unsupported)
+    }
+
+    pub fn validate_config(
+        &self,
+        snapshot: &ControllerSnapshot,
+        config: &ControllerConfig,
+    ) -> Result<(), ControllerEditError> {
+        config
+            .validate()
+            .map_err(ControllerEditError::InvalidConfig)?;
+        let nominal_requested =
+            config.bitrate.is_some() || config.sample_point.is_some() || config.sjw.is_some();
+        ensure_supported(self.nominal_timing, nominal_requested, "nominal_timing")?;
+        let data_requested = config.data_bitrate.is_some()
+            || config.data_sample_point.is_some()
+            || config.data_sjw.is_some();
+        ensure_supported(self.data_timing, data_requested, "data_timing")?;
+        ensure_supported(self.restart_ms, config.restart_ms.is_some(), "restart_ms")?;
+        ensure_supported(
+            self.termination,
+            config.termination_ohms.is_some(),
+            "termination_ohms",
+        )?;
+
+        for mode in config.modes.keys() {
+            if self.mode(*mode) == CapabilitySupport::Unsupported {
+                return Err(ControllerEditError::UnsupportedMode { mode: mode.label() });
+            }
+        }
+        validate_sjw("sjw", config.sjw, snapshot.bit_timing_limits.as_ref())?;
+        validate_sjw(
+            "data_sjw",
+            config.data_sjw,
+            snapshot.data_bit_timing_limits.as_ref(),
+        )?;
+
+        let fd_enabled = effective_mode(snapshot, config, ControllerMode::Fd);
+        if data_requested && !fd_enabled {
+            return Err(ControllerEditError::DataTimingRequiresFd);
+        }
+        if effective_mode(snapshot, config, ControllerMode::FdNonIso) && !fd_enabled {
+            return Err(ControllerEditError::FdNonIsoRequiresFd);
+        }
+        Ok(())
+    }
+}
+
+const fn support(supported: bool) -> CapabilitySupport {
+    if supported {
+        CapabilitySupport::Supported
+    } else {
+        CapabilitySupport::Unsupported
+    }
+}
+
+fn ensure_supported(
+    support: CapabilitySupport,
+    requested: bool,
+    field: &'static str,
+) -> Result<(), ControllerEditError> {
+    if requested && support == CapabilitySupport::Unsupported {
+        return Err(ControllerEditError::UnsupportedField { field });
+    }
+    Ok(())
+}
+
+fn validate_sjw(
+    field: &'static str,
+    value: Option<u32>,
+    limits: Option<&BitTimingLimits>,
+) -> Result<(), ControllerEditError> {
+    if let (Some(value), Some(limits)) = (value, limits)
+        && value > limits.sjw_max
+    {
+        return Err(ControllerEditError::SjwTooLarge {
+            field,
+            value,
+            maximum: limits.sjw_max,
+        });
+    }
+    Ok(())
+}
+
+fn effective_mode(
+    snapshot: &ControllerSnapshot,
+    config: &ControllerConfig,
+    mode: ControllerMode,
+) -> bool {
+    config
+        .modes
+        .get(&mode)
+        .copied()
+        .unwrap_or_else(|| snapshot.mode(mode).is_some_and(|status| status.enabled))
 }
 
 /// Backend-independent capabilities and readiness of one opened CAN channel.
@@ -445,6 +606,20 @@ pub fn sample_point_to_permille(value: f64) -> u32 {
 mod tests {
     use super::*;
 
+    fn timing_limits() -> BitTimingLimits {
+        BitTimingLimits {
+            controller: "test".to_owned(),
+            tseg1_min: 1,
+            tseg1_max: 16,
+            tseg2_min: 1,
+            tseg2_max: 8,
+            sjw_max: 4,
+            brp_min: 1,
+            brp_max: 1024,
+            brp_increment: 1,
+        }
+    }
+
     fn snapshot() -> ControllerSnapshot {
         ControllerSnapshot {
             interface: "can0".to_owned(),
@@ -588,6 +763,99 @@ mod tests {
         assert_eq!(
             capabilities.send_constraints(false),
             [ChannelConstraint::BusOff]
+        );
+    }
+
+    #[test]
+    fn edit_capabilities_follow_controller_timing_and_mode_support() {
+        let mut controller = snapshot();
+        controller.bit_timing_limits = Some(timing_limits());
+        controller
+            .modes
+            .iter_mut()
+            .find(|status| status.mode == ControllerMode::Loopback)
+            .unwrap()
+            .support = CapabilitySupport::Supported;
+        let capabilities = ControllerEditCapabilities::from_controller(&controller);
+
+        assert_eq!(capabilities.nominal_timing, CapabilitySupport::Supported);
+        assert_eq!(capabilities.data_timing, CapabilitySupport::Unsupported);
+        assert_eq!(
+            capabilities.mode(ControllerMode::Loopback),
+            CapabilitySupport::Supported
+        );
+        assert_eq!(
+            capabilities.mode(ControllerMode::Fd),
+            CapabilitySupport::Unknown
+        );
+    }
+
+    #[test]
+    fn edit_validation_rejects_unsupported_fields_and_sjw_limits() {
+        let mut controller = snapshot();
+        controller.bit_timing_limits = Some(timing_limits());
+        let capabilities = ControllerEditCapabilities::from_controller(&controller);
+
+        assert_eq!(
+            capabilities.validate_config(
+                &controller,
+                &ControllerConfig {
+                    data_bitrate: Some(2_000_000),
+                    ..ControllerConfig::default()
+                }
+            ),
+            Err(ControllerEditError::UnsupportedField {
+                field: "data_timing"
+            })
+        );
+        assert_eq!(
+            capabilities.validate_config(
+                &controller,
+                &ControllerConfig {
+                    sjw: Some(5),
+                    ..ControllerConfig::default()
+                }
+            ),
+            Err(ControllerEditError::SjwTooLarge {
+                field: "sjw",
+                value: 5,
+                maximum: 4,
+            })
+        );
+    }
+
+    #[test]
+    fn edit_validation_enforces_effective_fd_dependencies() {
+        let mut controller = snapshot();
+        controller.can_fd_capable = true;
+        controller.data_bit_timing_limits = Some(timing_limits());
+        for mode in [ControllerMode::Fd, ControllerMode::FdNonIso] {
+            controller
+                .modes
+                .iter_mut()
+                .find(|status| status.mode == mode)
+                .unwrap()
+                .support = CapabilitySupport::Supported;
+        }
+        let capabilities = ControllerEditCapabilities::from_controller(&controller);
+        let data_without_fd = ControllerConfig {
+            data_bitrate: Some(2_000_000),
+            ..ControllerConfig::default()
+        };
+        assert_eq!(
+            capabilities.validate_config(&controller, &data_without_fd),
+            Err(ControllerEditError::DataTimingRequiresFd)
+        );
+
+        let data_with_fd = ControllerConfig {
+            data_bitrate: Some(2_000_000),
+            modes: BTreeMap::from([(ControllerMode::Fd, true)]),
+            ..ControllerConfig::default()
+        };
+        assert!(
+            capabilities
+                .validate_config(&controller, &data_with_fd)
+                .is_ok()
         );
     }
 }

@@ -19,8 +19,9 @@ pub use config::{
 };
 pub use controller::{
     BitTiming, BitTimingLimits, CapabilitySupport, ChannelCapabilities, ChannelConstraint,
-    ControllerChange, ControllerConfig, ControllerDiff, ControllerMode, ControllerModeStatus,
-    ControllerSnapshot, ControllerState, ErrorCounters, sample_point_to_permille,
+    ControllerChange, ControllerConfig, ControllerDiff, ControllerEditCapabilities,
+    ControllerEditError, ControllerMode, ControllerModeStatus, ControllerSnapshot, ControllerState,
+    ErrorCounters, sample_point_to_permille,
 };
 pub use filter::{FilterError, FilterExpr, FilterSet};
 pub use frame::{CanFrame, CanId, Direction, FrameError, FrameKind, IdFormat};
