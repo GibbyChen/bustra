@@ -32,20 +32,20 @@ pub use send_editor::{
 use send_editor::{SendAction, SendEditor, SendKeyResult};
 
 const TRACE_CAPACITY: usize = 2_000;
+const ERROR_LOG_CAPACITY: usize = 100;
 const TRACE_TAB: usize = 0;
 const MESSAGES_TAB: usize = 1;
 const SIGNALS_TAB: usize = 2;
 const PLOTS_TAB: usize = 3;
 const SEND_TAB: usize = 4;
 const CONTROLLER_TAB: usize = 5;
-const TABS: [&str; 7] = [
+const TABS: [&str; 6] = [
     "Trace",
     "Messages",
     "Signals",
     "Plots",
     "Send",
     "Controller",
-    "Status",
 ];
 
 fn help_text(tab: usize) -> String {
@@ -65,7 +65,7 @@ fn help_text(tab: usize) -> String {
         _ => "  No view-specific commands",
     };
     format!(
-        "Global\n  q / Ctrl-C  Quit\n  Tab          Next view\n  Shift-Tab    Previous view\n  ?            Toggle help\n  Esc          Close help\n\n{view} view\n{commands}"
+        "Global\n  q / Ctrl-C  Quit\n  Tab          Next view\n  Shift-Tab    Previous view\n  ?            Toggle help\n  !            View error log\n  Esc          Close popup\n\n{view} view\n{commands}"
     )
 }
 
@@ -179,6 +179,13 @@ struct SignalSeries {
     samples: VecDeque<(i64, f64)>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ErrorLogEntry {
+    sequence: u64,
+    source: &'static str,
+    message: String,
+}
+
 impl SignalSeries {
     fn label(&self) -> String {
         format!("{}.{}", self.message, self.signal)
@@ -208,12 +215,14 @@ struct App {
     editor: Option<Editor>,
     search: String,
     show_help: bool,
+    show_error_log: bool,
     rx: u64,
     tx: u64,
-    decode_errors: u64,
     dropped_events: u64,
     recording: bool,
-    last_error: Option<String>,
+    footer_animation: u8,
+    error_sequence: u64,
+    error_log: VecDeque<ErrorLogEntry>,
     channel: Option<ChannelView>,
     last_send_error: Option<String>,
     send_editor: SendEditor,
@@ -247,12 +256,14 @@ impl App {
             editor: None,
             search: String::new(),
             show_help: false,
+            show_error_log: false,
             rx: 0,
             tx: 0,
-            decode_errors: 0,
             dropped_events: 0,
             recording: false,
-            last_error: None,
+            footer_animation: 0,
+            error_sequence: 0,
+            error_log: VecDeque::with_capacity(ERROR_LOG_CAPACITY),
             channel: None,
             last_send_error: None,
             send_editor: SendEditor::new(send_messages),
@@ -264,24 +275,32 @@ impl App {
         match event {
             RuntimeEvent::Frame { frame, decoded } => self.push_frame(frame, decoded),
             RuntimeEvent::DecodeError(error) => {
-                self.decode_errors += 1;
-                self.last_error = Some(error);
+                self.record_error("DBC", error);
             }
             RuntimeEvent::Channel(channel) => self.channel = Some(channel),
             RuntimeEvent::Status {
                 dropped_events,
                 recording,
             } => {
+                if dropped_events > self.dropped_events {
+                    let delta = dropped_events - self.dropped_events;
+                    self.record_error(
+                        "TUI",
+                        format!(
+                            "dropped {delta} UI event(s); {dropped_events} total (TUI event queue)"
+                        ),
+                    );
+                }
                 self.dropped_events = dropped_events;
                 self.recording = recording;
             }
-            RuntimeEvent::Error(error) => self.last_error = Some(error),
+            RuntimeEvent::Error(error) => self.record_error("Runtime", error),
             RuntimeEvent::SendError(failure) => {
                 let error = format_send_failure(&failure, self.channel.as_ref());
                 self.send_editor
                     .operation_error(failure.entry_id, error.clone());
                 self.last_send_error = Some(error.clone());
-                self.last_error = Some(error);
+                self.record_error("Send", error);
             }
             RuntimeEvent::SendSucceeded(entry_id) => {
                 self.send_editor.sent_once(entry_id);
@@ -290,7 +309,7 @@ impl App {
             RuntimeEvent::SendTaskStatus(status) => {
                 if let Some(error) = &status.error {
                     self.last_send_error = Some(error.clone());
-                    self.last_error = Some(error.clone());
+                    self.record_error("Send", error.clone());
                 }
                 self.send_editor.apply_task_status(status);
             }
@@ -306,9 +325,25 @@ impl App {
             }
             RuntimeEvent::ControllerError(error) => {
                 self.controller_editor.operation_error(error.clone());
-                self.last_error = Some(error);
+                self.record_error("Controller", error);
             }
         }
+    }
+
+    fn record_error(&mut self, source: &'static str, message: String) {
+        self.error_sequence = self.error_sequence.saturating_add(1);
+        if self.error_log.len() == ERROR_LOG_CAPACITY {
+            self.error_log.pop_front();
+        }
+        self.error_log.push_back(ErrorLogEntry {
+            sequence: self.error_sequence,
+            source,
+            message,
+        });
+    }
+
+    fn advance_footer_animation(&mut self) {
+        self.footer_animation = (self.footer_animation + 1) % 4;
     }
 
     fn push_frame(&mut self, frame: CanFrame, decoded: Option<DecodedMessageView>) {
@@ -396,6 +431,17 @@ impl App {
         if key.code == KeyCode::Char('q') {
             return Some(UserCommand::Quit);
         }
+        if self.show_error_log {
+            if matches!(key.code, KeyCode::Char('!') | KeyCode::Esc | KeyCode::Enter) {
+                self.show_error_log = false;
+            }
+            return None;
+        }
+        if key.code == KeyCode::Char('!') {
+            self.show_help = false;
+            self.show_error_log = true;
+            return None;
+        }
         if let Some(editor) = self.editor {
             return self.handle_editor_key(editor, key.code);
         }
@@ -418,6 +464,7 @@ impl App {
             }
             KeyCode::Char('?') => {
                 self.show_help = !self.show_help;
+                self.show_error_log = false;
                 None
             }
             KeyCode::Esc => {
@@ -551,8 +598,18 @@ impl App {
             PLOTS_TAB => self.render_plots(frame, layout[1]),
             SEND_TAB => self.render_send(frame, layout[1]),
             CONTROLLER_TAB => self.controller_editor.render(frame, layout[1]),
-            _ => self.render_status(frame, layout[1]),
+            _ => self.render_trace(frame, layout[1]),
         }
+        frame.render_widget(Paragraph::new(self.footer_line()), layout[2]);
+        if self.show_help {
+            self.render_help(frame);
+        }
+        if self.show_error_log {
+            self.render_error_log(frame);
+        }
+    }
+
+    fn footer_line(&self) -> Line<'static> {
         let mode = self.editor.map_or_else(
             || {
                 if self.paused_trace.is_some() {
@@ -563,17 +620,35 @@ impl App {
             },
             |editor| format!("EDIT {editor:?}"),
         );
-        let footer = format!(
-            " {mode} | Rx {} Tx {} | Tab view  ? help  q quit ",
-            self.rx, self.tx
-        );
-        frame.render_widget(
-            Paragraph::new(footer).style(Style::default().fg(Color::DarkGray)),
-            layout[2],
-        );
-        if self.show_help {
-            self.render_help(frame);
+        let normal = Style::default().fg(Color::DarkGray);
+        let mut spans = vec![Span::styled(
+            format!(
+                " {mode} | Rx {} Tx {} | ? help  ! errors  q quit",
+                self.rx, self.tx
+            ),
+            normal,
+        )];
+        if self.dropped_events > 0 {
+            let color = if self.footer_animation.is_multiple_of(2) {
+                Color::Red
+            } else {
+                Color::Yellow
+            };
+            spans.push(Span::styled(
+                format!(" | DROPPED {} (!)", self.dropped_events),
+                Style::default().fg(color).add_modifier(Modifier::BOLD),
+            ));
         }
+        if self.recording {
+            spans.push(Span::styled(
+                format!(
+                    " | Recording{}",
+                    ".".repeat(usize::from(self.footer_animation))
+                ),
+                Style::default().fg(Color::Cyan),
+            ));
+        }
+        Line::from(spans)
     }
 
     fn render_trace(&self, frame: &mut Frame<'_>, area: Rect) {
@@ -852,43 +927,6 @@ impl App {
         self.send_editor.render(frame, area, self.channel.as_ref());
     }
 
-    fn render_status(&self, frame: &mut Frame<'_>, area: Rect) {
-        let error = self.last_error.as_deref().unwrap_or("none");
-        let channel = self.channel.as_ref();
-        let capabilities = channel.map(|value| &value.capabilities);
-        let text = format!(
-            "Interface:       {}\nDriver:          {}\nLink:            {}\nController:      {}\nSocket mode:     {}\nFD capable:      {}\nFD mode:         {}\nLocal echo:      {}\nReceived:        {}\nTransmitted:     {}\nDropped events:  {}\nDecode errors:   {}\nRecording:       {}\nLast error:      {}",
-            capabilities.map_or("unknown", |value| value.interface.as_str()),
-            capabilities
-                .and_then(|value| value.driver.as_deref())
-                .unwrap_or("unknown"),
-            capabilities.map_or("unknown", |value| if value.link_up { "UP" } else { "DOWN" }),
-            capabilities.map_or("unknown", |value| controller_state_label(
-                value.controller_state
-            )),
-            capabilities.map_or("unknown", |value| if value.fd_socket {
-                "CAN FD"
-            } else {
-                "Classical"
-            }),
-            capabilities.map_or("unknown", |value| yes_no(value.can_fd_capable)),
-            capabilities.map_or("unknown", |value| on_off(value.fd_mode_enabled)),
-            channel.map_or("unknown", |value| on_off(value.local_echo)),
-            self.rx,
-            self.tx,
-            self.dropped_events,
-            self.decode_errors,
-            if self.recording { "active" } else { "off" },
-            error
-        );
-        frame.render_widget(
-            Paragraph::new(text)
-                .block(Block::default().borders(Borders::ALL).title(" Status "))
-                .wrap(Wrap { trim: false }),
-            area,
-        );
-    }
-
     fn render_help(&self, frame: &mut Frame<'_>) {
         let area = centered_rect(68, 76, frame.area());
         frame.render_widget(Clear, area);
@@ -896,6 +934,35 @@ impl App {
             Paragraph::new(help_text(self.tab))
                 .alignment(Alignment::Left)
                 .block(Block::default().borders(Borders::ALL).title(" Help ")),
+            area,
+        );
+    }
+
+    fn render_error_log(&self, frame: &mut Frame<'_>) {
+        let area = centered_rect(86, 78, frame.area());
+        frame.render_widget(Clear, area);
+        let visible_entries = usize::from(area.height.saturating_sub(5));
+        let skip = self.error_log.len().saturating_sub(visible_entries);
+        let mut lines = self
+            .error_log
+            .iter()
+            .skip(skip)
+            .map(|entry| {
+                Line::from(format!(
+                    "#{:04} [{}] {}",
+                    entry.sequence, entry.source, entry.message
+                ))
+            })
+            .collect::<Vec<_>>();
+        if lines.is_empty() {
+            lines.push(Line::from("No errors recorded."));
+        }
+        lines.push(Line::from(""));
+        lines.push(Line::from("!/Enter/Esc close"));
+        frame.render_widget(
+            Paragraph::new(lines)
+                .block(Block::default().borders(Borders::ALL).title(" Error Log "))
+                .wrap(Wrap { trim: false }),
             area,
         );
     }
@@ -1042,10 +1109,13 @@ async fn run_loop(
     let mut app = App::with_config(plot_config, send_messages);
     let mut input = EventStream::new();
     let mut tick = tokio::time::interval(Duration::from_millis(50));
+    let mut footer_tick = tokio::time::interval(Duration::from_millis(250));
+    footer_tick.tick().await;
     loop {
         terminal.draw(|frame| app.render(frame))?;
         tokio::select! {
             _ = tick.tick() => {}
+            _ = footer_tick.tick() => app.advance_footer_animation(),
             event = input.next() => {
                 match event {
                     Some(Ok(Event::Key(key))) => {
@@ -1202,6 +1272,14 @@ mod tests {
         (text, highlighted)
     }
 
+    fn footer_text(app: &App) -> String {
+        app.footer_line()
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect()
+    }
+
     fn key(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::NONE)
     }
@@ -1274,7 +1352,109 @@ mod tests {
         assert!(!help_text(4).contains("Edit search"));
         assert!(help_text(MESSAGES_TAB).contains("Select row"));
         assert!(help_text(SIGNALS_TAB).contains("Select row"));
-        assert!(help_text(6).contains("No view-specific commands"));
+        assert!(help_text(CONTROLLER_TAB).contains("Preview/apply"));
+        assert!(help_text(TRACE_TAB).contains("View error log"));
+        assert_eq!(TABS.len(), 6);
+        assert!(!TABS.contains(&"Status"));
+    }
+
+    #[test]
+    fn footer_keeps_live_counters_and_removes_tab_hint() {
+        let app = App::default();
+        let footer = footer_text(&app);
+
+        assert!(footer.contains("LIVE"));
+        assert!(footer.contains("Rx 0 Tx 0"));
+        assert!(footer.contains("! errors"));
+        assert!(!footer.contains("Tab view"));
+        assert!(!footer.contains("Recording"));
+    }
+
+    #[test]
+    fn recording_footer_cycles_zero_to_three_dots() {
+        let mut app = App {
+            recording: true,
+            ..App::default()
+        };
+
+        for expected in ["Recording", "Recording.", "Recording..", "Recording..."] {
+            assert!(footer_text(&app).ends_with(expected));
+            app.advance_footer_animation();
+        }
+        assert!(footer_text(&app).ends_with("Recording"));
+    }
+
+    #[test]
+    fn dropped_footer_alert_changes_color_with_animation() {
+        let mut app = App {
+            dropped_events: 7,
+            ..App::default()
+        };
+
+        let line = app.footer_line();
+        let alert = line
+            .spans
+            .iter()
+            .find(|span| span.content.contains("DROPPED"))
+            .unwrap();
+        assert!(alert.content.contains("7 (!)"));
+        assert_eq!(alert.style.fg, Some(Color::Red));
+
+        app.advance_footer_animation();
+        let line = app.footer_line();
+        let alert = line
+            .spans
+            .iter()
+            .find(|span| span.content.contains("DROPPED"))
+            .unwrap();
+        assert_eq!(alert.style.fg, Some(Color::Yellow));
+    }
+
+    #[test]
+    fn error_log_collects_sources_and_toggles_globally() {
+        let mut app = App::default();
+        app.apply_runtime_event(RuntimeEvent::DecodeError("short DBC frame".to_owned()));
+        app.apply_runtime_event(RuntimeEvent::Error("receive failed".to_owned()));
+        app.apply_runtime_event(RuntimeEvent::Status {
+            dropped_events: 3,
+            recording: true,
+        });
+
+        assert_eq!(app.error_log.len(), 3);
+        assert_eq!(app.error_log[0].source, "DBC");
+        assert_eq!(app.error_log[1].source, "Runtime");
+        assert!(app.error_log[2].message.contains("3 total"));
+
+        app.editor = Some(Editor::Search);
+        app.handle_key(key(KeyCode::Char('!')));
+        assert!(app.show_error_log);
+        let rendered = rendered(&app).0;
+        assert!(rendered.contains("Error Log"));
+        assert!(rendered.contains("short DBC frame"));
+        assert!(rendered.contains("receive failed"));
+        app.handle_key(key(KeyCode::Char('!')));
+        assert!(!app.show_error_log);
+    }
+
+    #[test]
+    fn error_log_is_bounded_and_dropped_updates_are_not_duplicated() {
+        let mut app = App::default();
+        app.apply_runtime_event(RuntimeEvent::Status {
+            dropped_events: 2,
+            recording: false,
+        });
+        app.apply_runtime_event(RuntimeEvent::Status {
+            dropped_events: 2,
+            recording: false,
+        });
+        assert_eq!(app.error_log.len(), 1);
+
+        for index in 0..ERROR_LOG_CAPACITY + 5 {
+            app.record_error("Test", format!("failure {index}"));
+        }
+        assert_eq!(app.error_log.len(), ERROR_LOG_CAPACITY);
+        assert_eq!(app.error_log.front().unwrap().sequence, 7);
+        assert_eq!(app.error_log.back().unwrap().sequence, 106);
     }
 
     #[test]
@@ -1321,7 +1501,7 @@ mod tests {
         assert_eq!(app.selected_signal_row, 2);
         assert_eq!(app.selected_signal, 2);
 
-        app.tab = 6;
+        app.tab = TRACE_TAB;
         app.handle_key(key(KeyCode::Up));
         assert_eq!(app.selected_message, 1);
         assert_eq!(app.selected_signal_row, 2);
@@ -1381,11 +1561,6 @@ mod tests {
         app.handle_key(key(KeyCode::Enter));
         assert!(rendered(&app).0.contains("Edit name"));
         app.handle_key(key(KeyCode::Esc));
-
-        app.tab = 6;
-        let (text, highlighted) = rendered(&app);
-        assert!(!text.contains('>'));
-        assert_eq!(highlighted, 0);
     }
 
     #[test]
@@ -1556,7 +1731,7 @@ mod tests {
 
     #[test]
     fn renders_every_tab_on_a_small_terminal() {
-        let backend = TestBackend::new(100, 30);
+        let backend = TestBackend::new(80, 24);
         let mut terminal = Terminal::new(backend).unwrap();
         let mut app = App::default();
         app.push_frame(
