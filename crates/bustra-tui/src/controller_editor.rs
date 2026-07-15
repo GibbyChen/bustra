@@ -216,26 +216,45 @@ impl ControllerEditor {
         let capabilities = ControllerEditCapabilities::from_controller(snapshot);
         let areas = Layout::default()
             .direction(Direction::Vertical)
-            .constraints([Constraint::Length(3), Constraint::Min(8)])
+            .constraints([Constraint::Length(4), Constraint::Min(8)])
             .split(area);
         let status = if self.applying {
             Some("APPLYING")
         } else {
             self.status.as_deref()
         };
-        let title = format!(
-            "{} driver={} link={} state={:?}{}",
-            snapshot.interface,
-            snapshot.driver.as_deref().unwrap_or("unknown"),
-            if snapshot.is_up { "UP" } else { "DOWN" },
-            snapshot.state,
-            status.map_or_else(String::new, |status| format!(" | {status}"))
+        let status_title = status.map_or_else(
+            || " Status ".to_owned(),
+            |status| format!(" Status | {status} "),
         );
-        frame.render_widget(
-            Paragraph::new(title)
-                .block(Block::default().borders(Borders::ALL).title(" Controller ")),
-            areas[0],
+        let (tec, rec) = snapshot.error_counters.map_or_else(
+            || ("unknown".to_owned(), "unknown".to_owned()),
+            |counters| (counters.tx.to_string(), counters.rx.to_string()),
         );
+        let status_table = Table::new(
+            [Row::new([
+                snapshot.interface.clone(),
+                snapshot.driver.as_deref().unwrap_or("unknown").to_owned(),
+                if snapshot.is_up { "UP" } else { "DOWN" }.to_owned(),
+                format!("{:?}", snapshot.state),
+                tec,
+                rec,
+            ])],
+            [
+                Constraint::Length(14),
+                Constraint::Length(16),
+                Constraint::Length(8),
+                Constraint::Min(16),
+                Constraint::Length(9),
+                Constraint::Length(9),
+            ],
+        )
+        .header(
+            Row::new(["Interface", "Driver", "Link", "State", "TEC", "REC"])
+                .style(Style::default().add_modifier(Modifier::BOLD)),
+        )
+        .block(Block::default().borders(Borders::ALL).title(status_title));
+        frame.render_widget(status_table, areas[0]);
 
         let rows = FIELDS.iter().map(|field| {
             let support = self.field_support(*field, &capabilities);
@@ -798,7 +817,58 @@ mod tests {
             .collect::<String>();
 
         assert!(rendered.contains("Properties"));
+        assert!(rendered.contains("Status"));
         assert!(!rendered.contains("Action"));
+    }
+
+    #[test]
+    fn status_table_shows_controller_error_counters() {
+        let backend = TestBackend::new(100, 30);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let mut editor = ControllerEditor::default();
+        let mut controller = snapshot();
+        controller.error_counters = Some(ErrorCounters { tx: 12, rx: 34 });
+        editor.set_snapshot(controller);
+
+        terminal
+            .draw(|frame| editor.render(frame, frame.area()))
+            .unwrap();
+        let rendered = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+
+        assert!(rendered.contains("Interface"));
+        assert!(rendered.contains("TEC"));
+        assert!(rendered.contains("REC"));
+        assert!(rendered.contains("12"));
+        assert!(rendered.contains("34"));
+    }
+
+    #[test]
+    fn status_table_marks_unavailable_error_counters_unknown() {
+        let backend = TestBackend::new(100, 30);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let mut editor = ControllerEditor::default();
+        let mut controller = snapshot();
+        controller.error_counters = None;
+        editor.set_snapshot(controller);
+
+        terminal
+            .draw(|frame| editor.render(frame, frame.area()))
+            .unwrap();
+        let rendered = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+
+        assert!(rendered.matches("unknown").count() >= 2);
     }
 
     #[test]
