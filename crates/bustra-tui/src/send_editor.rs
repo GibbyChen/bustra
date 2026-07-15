@@ -31,6 +31,16 @@ const PROPERTIES: [SendProperty; 13] = [
     SendProperty::LastError,
 ];
 
+fn focus_row_style(active: bool) -> Style {
+    if active {
+        selected_row_style()
+    } else {
+        Style::default()
+            .fg(Color::Cyan)
+            .add_modifier(Modifier::BOLD)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SendMode {
     Manual,
@@ -498,7 +508,7 @@ impl SendEditor {
             Row::new(["Name", "ID", "Bytes", "Mode", "Frame", "State", "Sent"])
                 .style(Style::default().add_modifier(Modifier::BOLD)),
         )
-        .row_highlight_style(selected_row_style())
+        .row_highlight_style(focus_row_style(active))
         .highlight_symbol(if active { "> " } else { "  " })
         .block(Block::default().borders(Borders::ALL).title(if active {
             " Messages [ACTIVE] "
@@ -539,7 +549,7 @@ impl SendEditor {
             Row::new(["Group", "Property", "Value", "Support"])
                 .style(Style::default().add_modifier(Modifier::BOLD)),
         )
-        .row_highlight_style(selected_row_style())
+        .row_highlight_style(focus_row_style(active))
         .highlight_symbol(if active { "> " } else { "  " })
         .block(Block::default().borders(Borders::ALL).title(if active {
             " Properties [ACTIVE] "
@@ -982,6 +992,7 @@ fn input_character_allowed(property: SendProperty, character: char) -> bool {
 #[cfg(test)]
 mod tests {
     use bustra_core::{ChannelCapabilities, ControllerState};
+    use ratatui::{Terminal, backend::TestBackend, buffer::Buffer};
 
     use super::*;
 
@@ -999,6 +1010,54 @@ mod tests {
             },
             local_echo: true,
         }
+    }
+
+    fn focus_backgrounds(editor: &SendEditor) -> (usize, usize) {
+        let area = Rect::new(0, 0, 100, 30);
+        let areas = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(4),
+                Constraint::Percentage(38),
+                Constraint::Min(10),
+            ])
+            .split(area);
+        let backend = TestBackend::new(area.width, area.height);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| editor.render(frame, frame.area(), Some(&ready_fd_channel())))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        (
+            dark_background_cells(buffer, areas[1]),
+            dark_background_cells(buffer, areas[2]),
+        )
+    }
+
+    fn dark_background_cells(buffer: &Buffer, area: Rect) -> usize {
+        (area.y..area.y + area.height)
+            .flat_map(|y| (area.x..area.x + area.width).map(move |x| (x, y)))
+            .filter(|position| buffer[*position].bg == Color::DarkGray)
+            .count()
+    }
+
+    #[test]
+    fn left_and_right_move_the_active_background_between_tables() {
+        let mut editor = SendEditor::default();
+
+        let (messages, properties) = focus_backgrounds(&editor);
+        assert!(messages > 0);
+        assert_eq!(properties, 0);
+
+        editor.handle_key(KeyCode::Right, None);
+        let (messages, properties) = focus_backgrounds(&editor);
+        assert_eq!(messages, 0);
+        assert!(properties > 0);
+
+        editor.handle_key(KeyCode::Left, None);
+        let (messages, properties) = focus_backgrounds(&editor);
+        assert!(messages > 0);
+        assert_eq!(properties, 0);
     }
 
     #[test]
