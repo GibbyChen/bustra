@@ -8,6 +8,8 @@ use serde::{Deserialize, Serialize};
 use serde_yaml_ng::Value;
 use thiserror::Error;
 
+use crate::controller::ControllerConfig;
+
 fn default_version() -> u32 {
     1
 }
@@ -67,6 +69,15 @@ impl ProjectConfig {
                     channel.name
                 )));
             }
+            channel.controller.validate().map_err(|error| {
+                ConfigError::Validation(format!("channel `{}`: {error}", channel.name))
+            })?;
+            if channel.controller.data_bitrate.is_some() && !channel.fd {
+                return Err(ConfigError::Validation(format!(
+                    "channel `{}` configures data_bitrate but fd is false",
+                    channel.name
+                )));
+            }
         }
         for periodic in &self.periodic {
             if !names.contains(periodic.channel.as_str()) {
@@ -107,12 +118,48 @@ impl ProjectConfig {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ChannelConfig {
     pub name: String,
     pub interface: String,
     #[serde(default)]
     pub fd: bool,
+    #[serde(default)]
+    pub controller: ControllerConfig,
+    #[serde(default)]
+    pub socket: SocketConfig,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorFramePolicy {
+    #[default]
+    None,
+    All,
+}
+
+/// Per-socket behavior; unlike controller modes, these settings do not reconfigure the bus.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SocketConfig {
+    #[serde(default = "default_true")]
+    pub local_echo: bool,
+    #[serde(default)]
+    pub receive_own_messages: bool,
+    #[serde(default)]
+    pub join_filters: bool,
+    #[serde(default)]
+    pub error_frames: ErrorFramePolicy,
+}
+
+impl Default for SocketConfig {
+    fn default() -> Self {
+        Self {
+            local_echo: true,
+            receive_own_messages: false,
+            join_filters: false,
+            error_frames: ErrorFramePolicy::None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

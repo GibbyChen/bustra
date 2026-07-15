@@ -11,14 +11,16 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use args::{
-    CaptureArgs, Cli, Command, InspectArgs, PeriodicArgs, ReplayArgs, ReplayDirection, SendArgs,
+    CaptureArgs, Cli, Command, InspectArgs, LinkArgs, LinkCommand, PeriodicArgs, ReplayArgs,
+    ReplayDirection, SendArgs,
 };
 use bustra_core::{
-    Bus, CanFrame, Direction, FileLogWriter, FilterExpr, FilterSet, FrameKind, LogReader,
+    BitTiming, BitTimingLimits, Bus, CanFrame, CapabilitySupport, ControllerDiff,
+    ControllerSnapshot, Direction, FileLogWriter, FilterExpr, FilterSet, FrameKind, LogReader,
     LogRecord, PeriodicSchedule, ProjectConfig, SessionHeader, load_project,
 };
 use bustra_dbc::Database;
-use bustra_socketcan::{SocketCanBus, available_interfaces};
+use bustra_socketcan::{SocketCanBus, available_interfaces, controller_snapshot};
 use clap::Parser;
 
 #[tokio::main]
@@ -35,12 +37,210 @@ async fn main() -> ExitCode {
 async fn run(cli: Cli) -> Result<()> {
     match cli.command {
         Command::Interfaces { json } => list_interfaces(json),
+        Command::Link(args) => link(args),
         Command::Capture(args) => capture(args).await,
         Command::Send(args) => send(args).await,
         Command::Periodic(args) => periodic(args).await,
         Command::Inspect(args) => inspect(args),
         Command::Replay(args) => replay(args).await,
         Command::Tui(args) => tui_runtime::run(args).await,
+    }
+}
+
+fn link(args: LinkArgs) -> Result<()> {
+    match args.command {
+        LinkCommand::Show { interface, json } => {
+            let snapshot = controller_snapshot(&interface)?;
+            print_controller(&snapshot, json)
+        }
+        LinkCommand::Capabilities { interface, json } => {
+            let snapshot = controller_snapshot(&interface)?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "interface": snapshot.interface,
+                        "driver": snapshot.driver,
+                        "is_virtual": snapshot.is_virtual,
+                        "can_fd_capable": snapshot.can_fd_capable,
+                        "bit_timing_limits": snapshot.bit_timing_limits,
+                        "data_bit_timing_limits": snapshot.data_bit_timing_limits,
+                        "termination_ohms": snapshot.termination_ohms,
+                        "modes": snapshot.modes,
+                    }))?
+                );
+            } else {
+                println!(
+                    "{} driver={} CAN-FD={}",
+                    snapshot.interface,
+                    snapshot.driver.as_deref().unwrap_or("unknown"),
+                    yes_no(snapshot.can_fd_capable)
+                );
+                print_timing_limits("nominal", snapshot.bit_timing_limits.as_ref());
+                print_timing_limits("data", snapshot.data_bit_timing_limits.as_ref());
+                println!("MODE\tENABLED\tSUPPORT");
+                for mode in snapshot.modes {
+                    println!(
+                        "{}\t{}\t{}",
+                        mode.mode.label(),
+                        yes_no(mode.enabled),
+                        support_label(mode.support)
+                    );
+                }
+            }
+            Ok(())
+        }
+        LinkCommand::Diff {
+            project,
+            channel,
+            interface,
+            json,
+        } => {
+            let project = load_project(&project)?;
+            let channel = channel
+                .as_deref()
+                .map_or_else(
+                    || project.channels.first(),
+                    |name| {
+                        project
+                            .channels
+                            .iter()
+                            .find(|candidate| candidate.name == name)
+                    },
+                )
+                .with_context(|| "project has no matching channel")?;
+            let interface = interface.as_deref().unwrap_or(&channel.interface);
+            let snapshot = controller_snapshot(interface)?;
+            let diff = ControllerDiff::between(&snapshot, &channel.controller);
+            if json {
+                println!("{}", serde_json::to_string_pretty(&diff)?);
+            } else if diff.is_empty() {
+                println!("{interface}: controller configuration already matches");
+            } else {
+                println!("FIELD\tCURRENT\tDESIRED\tLINK-DOWN");
+                for change in diff.changes {
+                    println!(
+                        "{}\t{}\t{}\t{}",
+                        change.field,
+                        change.current.as_deref().unwrap_or("unset"),
+                        change.desired,
+                        yes_no(change.requires_link_down)
+                    );
+                }
+                for warning in diff.warnings {
+                    eprintln!("warning: {warning}");
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+fn print_controller(snapshot: &ControllerSnapshot, json: bool) -> Result<()> {
+    if json {
+        println!("{}", serde_json::to_string_pretty(snapshot)?);
+        return Ok(());
+    }
+    println!("Interface:       {}", snapshot.interface);
+    println!("Index:           {}", snapshot.index);
+    println!(
+        "Driver:          {}",
+        snapshot.driver.as_deref().unwrap_or("unknown")
+    );
+    println!(
+        "Parent:          {} {}",
+        snapshot.parent_bus.as_deref().unwrap_or("unknown"),
+        snapshot.parent_device.as_deref().unwrap_or("")
+    );
+    println!("Virtual:         {}", yes_no(snapshot.is_virtual));
+    println!(
+        "Link:            {}",
+        if snapshot.is_up { "UP" } else { "DOWN" }
+    );
+    println!("State:           {:?}", snapshot.state);
+    println!(
+        "MTU / CAN FD:    {} / {}",
+        snapshot
+            .mtu
+            .map_or_else(|| "unknown".to_owned(), |mtu| mtu.to_string()),
+        yes_no(snapshot.can_fd_capable)
+    );
+    println!(
+        "Clock:           {}",
+        snapshot
+            .clock_hz
+            .map_or_else(|| "unknown".to_owned(), |clock| format!("{clock} Hz"))
+    );
+    println!(
+        "Restart:         {}",
+        snapshot.restart_ms.map_or_else(
+            || "unsupported/unknown".to_owned(),
+            |value| format!("{value} ms")
+        )
+    );
+    print_timing("Nominal timing", snapshot.bit_timing.as_ref());
+    print_timing("Data timing", snapshot.data_bit_timing.as_ref());
+    if let Some(counters) = snapshot.error_counters {
+        println!("Error counters:  tx={} rx={}", counters.tx, counters.rx);
+    }
+    let enabled = snapshot
+        .modes
+        .iter()
+        .filter(|mode| mode.enabled)
+        .map(|mode| mode.mode.label())
+        .collect::<Vec<_>>();
+    println!(
+        "Modes enabled:   {}",
+        if enabled.is_empty() {
+            "none".to_owned()
+        } else {
+            enabled.join(", ")
+        }
+    );
+    Ok(())
+}
+
+fn print_timing(label: &str, timing: Option<&BitTiming>) {
+    if let Some(timing) = timing {
+        println!(
+            "{label}: {} bit/s sample={:.1}% sjw={} brp={} tq={}ns",
+            timing.bitrate,
+            f64::from(timing.sample_point_permille) / 10.0,
+            timing.sjw,
+            timing.brp,
+            timing.tq_ns
+        );
+    } else {
+        println!("{label}: unset");
+    }
+}
+
+fn print_timing_limits(label: &str, limits: Option<&BitTimingLimits>) {
+    if let Some(limits) = limits {
+        println!(
+            "{label}: controller={} tseg1={}..{} tseg2={}..{} sjw<= {} brp={}..{} step={}",
+            limits.controller,
+            limits.tseg1_min,
+            limits.tseg1_max,
+            limits.tseg2_min,
+            limits.tseg2_max,
+            limits.sjw_max,
+            limits.brp_min,
+            limits.brp_max,
+            limits.brp_increment
+        );
+    }
+}
+
+const fn yes_no(value: bool) -> &'static str {
+    if value { "yes" } else { "no" }
+}
+
+const fn support_label(value: CapabilitySupport) -> &'static str {
+    match value {
+        CapabilitySupport::Supported => "supported",
+        CapabilitySupport::Unsupported => "unsupported",
+        CapabilitySupport::Unknown => "unknown",
     }
 }
 

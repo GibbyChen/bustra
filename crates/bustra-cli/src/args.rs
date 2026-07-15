@@ -21,6 +21,8 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Inspect and configure Linux CAN network devices.
+    Link(LinkArgs),
     /// Print frames received from a CAN interface.
     Capture(CaptureArgs),
     /// Send one raw CAN frame.
@@ -33,6 +35,47 @@ pub enum Command {
     Replay(ReplayArgs),
     /// Open the interactive terminal UI.
     Tui(TuiArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct LinkArgs {
+    #[command(subcommand)]
+    pub command: LinkCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum LinkCommand {
+    /// Show controller identity, state, timing and modes without changing it.
+    Show {
+        /// SocketCAN interface, for example can0.
+        interface: String,
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show controller feature support and enabled modes.
+    Capabilities {
+        /// SocketCAN interface, for example can0.
+        interface: String,
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Compare one project channel with the live controller.
+    Diff {
+        /// YAML project file containing the desired controller settings.
+        #[arg(short, long)]
+        project: PathBuf,
+        /// Project channel name; defaults to the first channel.
+        #[arg(long)]
+        channel: Option<String>,
+        /// SocketCAN interface override.
+        #[arg(short, long)]
+        interface: Option<String>,
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -268,6 +311,19 @@ mod tests {
         };
         assert_eq!(args.message.as_deref(), Some("EngineData"));
         assert_eq!(args.signals, ["Speed=12.5"]);
+    }
+
+    #[test]
+    fn parses_nested_link_commands() {
+        let cli = Cli::try_parse_from(["bustra", "link", "show", "can0", "--json"]).unwrap();
+        let Command::Link(LinkArgs {
+            command: LinkCommand::Show { interface, json },
+        }) = cli.command
+        else {
+            panic!("expected link show command");
+        };
+        assert_eq!(interface, "can0");
+        assert!(json);
     }
 
     #[test]

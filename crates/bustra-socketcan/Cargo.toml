@@ -12,6 +12,7 @@ async-trait.workspace = true
 bustra-core = { path = "../bustra-core" }
 serde.workspace = true
 socketcan.workspace = true
+thiserror.workspace = true
 
 [lints]
 workspace = true

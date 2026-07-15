@@ -22,7 +22,7 @@ ratatui = "0.30.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml_ng = "0.10"
-socketcan = { version = "3.6", default-features = false, features = ["tokio"] }
+socketcan = { version = "3.6", default-features = false, features = ["tokio", "netlink"] }
 thiserror = "2"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-util = { version = "0.7", features = ["rt"] }

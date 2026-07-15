@@ -1,5 +1,9 @@
 //! Linux SocketCAN backend for Bustra.
 
+pub mod controller;
+
+pub use controller::{ControllerError, controller_snapshot};
+
 use std::{
     fs, io,
     path::Path,

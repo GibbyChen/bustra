@@ -2,6 +2,7 @@
 
 pub mod bus;
 pub mod config;
+pub mod controller;
 pub mod filter;
 pub mod frame;
 pub mod log;
@@ -9,7 +10,15 @@ pub mod scheduler;
 pub mod statistics;
 
 pub use bus::{Bus, BusError, BusStatus};
-pub use config::{ChannelConfig, ConfigError, ProjectConfig, load_project, parse_project};
+pub use config::{
+    ChannelConfig, ConfigError, ErrorFramePolicy, ProjectConfig, SocketConfig, load_project,
+    parse_project,
+};
+pub use controller::{
+    BitTiming, BitTimingLimits, CapabilitySupport, ControllerChange, ControllerConfig,
+    ControllerDiff, ControllerMode, ControllerModeStatus, ControllerSnapshot, ControllerState,
+    ErrorCounters, sample_point_to_permille,
+};
 pub use filter::{FilterError, FilterExpr, FilterSet};
 pub use frame::{CanFrame, CanId, Direction, FrameError, FrameKind, IdFormat};
 pub use log::{
