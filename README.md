@@ -181,6 +181,9 @@ Controller 页根据驱动报告的能力开放 nominal/data timing、终端电�
 提供错误计数时 TEC/REC 显示 `unknown`。
 Apply 会展示 diff 和需要临时 DOWN 的字段，确认后应用设置并恢复目标链路状态；没有独立的
 Restart 操作，Apply 后若控制器仍为 BUS-OFF 会自动恢复。Apply 期间允许接收和绘图暂停。
+runtime 会在 Apply 前释放 Rx/Tx socket，完成后按当前工程配置重新打开；短暂的 Link DOWN
+或 receive I/O 错误不会再关闭 TUI。socket 暂时无法恢复时，TUI 保持运行、每秒自动重试，
+并把完整原因写入 `!` 错误日志。
 Controller 页不保留独立 Action 面板，操作错误通过可关闭弹窗完整显示，Apply 失败时保留
 草稿以便修正或重试。全局错误日志同时保留 Dropped、DBC、runtime、Send 和 Controller
 错误，使用 `!`、`Enter` 或 `Esc` 关闭。
