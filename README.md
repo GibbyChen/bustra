@@ -2,15 +2,17 @@
 
 Bustra 是一个面向 Linux、无屏测试台架和自动化环境的 CAN/CAN FD 分析与仿真工具。它使用 SocketCAN，提供同一个 `bustra` 可执行文件下的 CLI 与 SSH 友好 TUI。
 
-当前 MVP 支持：
+当前 `develop` 分支支持：
 
 - SocketCAN、`vcan`、Classical CAN 和 CAN FD。
-- 实时 Trace、ID/掩码/方向/接口/帧类型过滤和周期统计。
+- PCAN 等原生 SocketCAN 适配器的能力探测、位时序和控制器模式配置。
+- 实时 Trace、ID/掩码/方向/接口/帧类型过滤、周期/频率/抖动和 payload 变化统计。
 - DBC Intel/Motorola、signed/unsigned、缩放、枚举、常见 multiplexing 编解码。
-- 原始帧和 DBC 信号发送、无漂移周期发送。
+- 原始帧和 DBC 信号发送、无漂移周期发送、多报文/多通道 Restbus。
 - JSONL v1 日志、离线过滤查看和变速回放。
-- YAML 工程配置。
-- Trace、Messages、Signals、Send、Status 五视图 TUI。
+- 硬件内部、Socket receive-own、vcan、外部回显四类 loopback 测试路径。
+- YAML 工程配置，控制器和每个 socket 的行为独立配置。
+- Trace、Messages、Signals、Plots、Send、Status 六视图 TUI；DBC 数值信号实时折线图。
 
 ## 构建
 
@@ -21,12 +23,58 @@ cargo build --release
 ./target/release/bustra --help
 ```
 
-程序不会自动修改网络接口或提权。真实 CAN 设备请先用发行版提供的 `iproute2` 配置。创建测试用 `vcan0`：
+程序不会自动提权，也不会在普通 capture/send/tui 命令中修改网络接口。只有显式执行 `link set/apply/up/down/restart` 和 hardware loopback 测试时才会改控制器。创建测试用 `vcan0`：
 
 ```bash
 sudo ./scripts/setup-vcan.sh vcan0
 ./target/release/bustra interfaces
 ```
+
+## PCAN 与控制器配置
+
+查看当前设备、状态、bit timing constant 和 ctrlmode 能力，不会改变硬件：
+
+```bash
+bustra link show can0
+bustra link capabilities can0
+```
+
+直接预览或设置参数。未提供的值保持不变，写参数时工具会按需 DOWN，并恢复/应用目标链路状态：
+
+```bash
+bustra link set can0 --bitrate 500000 --sample-point 0.875 \
+  --restart-ms 100 --berr-reporting true --state up --dry-run
+bustra link set can0 --bitrate 500000 --sample-point 0.875 \
+  --restart-ms 100 --berr-reporting true --state up
+```
+
+也可以使用 [PCAN Classic 工程样例](examples/pcan-classic.yaml)，建议先 diff：
+
+```bash
+bustra link diff --project examples/pcan-classic.yaml
+bustra link apply --project examples/pcan-classic.yaml --dry-run
+bustra link apply --project examples/pcan-classic.yaml
+```
+
+支持的控制器设置包括仲裁/数据 bit timing、sample point、SJW、自动 bus-off restart、可配置终端电阻，以及 `loopback`、`listen_only`、`triple_sampling`、`one_shot`、`berr_reporting`、`fd`、`presume_ack`、`fd_non_iso`、`cc_len8_dlc`。驱动不能只读确认的模式显示为 `unknown`，实际应用时由内核给出明确成功或错误。
+
+### Loopback 矩阵
+
+```bash
+# 同一 socket 接收自己的本地回显
+bustra loopback test --interface vcan0 --mode socket --count 10
+
+# 独立 Tx/Rx socket 验证 vcan
+bustra loopback test --interface vcan0 --mode virtual --count 10
+
+# 临时启用控制器硬件内部回环，测试后恢复原 ctrlmode 和链路状态
+bustra loopback test --interface can0 --mode hardware --count 10
+
+# 禁止本地回显，等待外部节点/线束把探测帧回送
+bustra loopback test --interface can0 --mode external --timeout 2s
+```
+
+项目 channel 下的 `socket` 可分别配置 `local_echo`、`receive_own_messages`、`join_filters` 和 `error_frames: none|all`。这些是 socket 行为，不等同于控制器 hardware loopback。
 
 ## CLI 快速开始
 
@@ -89,6 +137,7 @@ bustra replay run.jsonl --interface vcan0 --direction any
 
 ```bash
 bustra tui --interface vcan0 --dbc examples/vehicle.dbc --output tui.jsonl
+bustra tui --project examples/project.yaml --history-samples 10000 --plot-window 30s
 ```
 
 常用按键：
@@ -96,6 +145,7 @@ bustra tui --interface vcan0 --dbc examples/vehicle.dbc --output tui.jsonl
 - `Tab`/`Shift-Tab`：切换视图。
 - `/`：编辑 Trace 搜索；`Enter` 完成。
 - `Space`：暂停/恢复 Trace 呈现，后台统计和记录不会暂停。
+- Plots 页 `Up`/`Down` 选信号，`+`/`-` 调整时间窗，`a` 切换 autoscale/包含零点。
 - `i`/`d`：在 Send 页编辑 ID/数据。
 - `f`/`b`：在 Send 页切换 CAN FD/BRS；`s` 发送。
 - `?`：帮助；`q` 或 `Ctrl-C`：退出。
@@ -111,6 +161,15 @@ bustra periodic --project examples/project.yaml
 bustra tui --project examples/project.yaml
 ```
 
+启动项目中所有启用的周期报文，形成多报文/多通道 Restbus；可先查看调度表：
+
+```bash
+bustra restbus --project examples/project.yaml --dry-run
+bustra restbus --project examples/project.yaml --duration 30s
+```
+
+每个周期项支持 `name`、`channel`、`period_ms`、`initial_delay_ms`、`count`、`enabled` 和 `brs`。不设置 `count` 时持续运行到 duration 或 Ctrl-C。
+
 ## 测试
 
 ```bash
@@ -125,6 +184,6 @@ cargo test --workspace --all-targets
 cargo test -p bustra-socketcan --test vcan -- --ignored --nocapture
 ```
 
-## 当前边界
+## 路线图
 
-MVP 暂不包含远程 Agent/RPC、LIN/J1939/UDS、通用脚本引擎、故障注入、插件 ABI，以及 BLF/ASC/MDF 等日志格式。详细架构和后续边界见[设计文档](docs/superpowers/specs/2026-07-15-can-simulation-mvp-design.md)。
+完整 CAN feature 目录、能力边界和后续网关/故障注入、candump/ASC、ISO-TP/UDS/J1939 计划见 [CAN Pro 扩展设计](docs/superpowers/specs/2026-07-15-can-pro-expansion-design.md) 与 [实施计划](docs/superpowers/plans/2026-07-15-can-pro-expansion-plan.md)。

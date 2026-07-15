@@ -4,6 +4,11 @@ channels:
   - name: simulation
     interface: vcan0
     fd: false
+    socket:
+      local_echo: true
+      receive_own_messages: false
+      join_filters: false
+      error_frames: all
 
 dbc:
   - vehicle.dbc
@@ -16,10 +21,18 @@ recording:
   path: live-capture.jsonl
   filtered_only: true
 
+visualization:
+  history_samples: 2000
+  plot_window_seconds: 10
+  autoscale: true
+
 periodic:
   - channel: simulation
+    name: EngineData
     id: "0x100"
     data: "01 D2 04 FB 00 00 00 00"
     period_ms: 100
+    initial_delay_ms: 0
     count: 10
-
+    enabled: true
+    brs: false

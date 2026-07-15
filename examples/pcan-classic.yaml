@@ -1,0 +1,49 @@
+version: 1
+
+# PCAN-USB exposed by the Linux peak_usb SocketCAN driver.
+# Change bitrate/sample point to match the real bus before applying.
+channels:
+  - name: pcan
+    interface: can0
+    fd: false
+    controller:
+      bitrate: 500000
+      sample_point: 0.875
+      sjw: 1
+      restart_ms: 100
+      modes:
+        berr_reporting: true
+        listen_only: false
+        one_shot: false
+        loopback: false
+      up: true
+    socket:
+      local_echo: true
+      receive_own_messages: false
+      join_filters: false
+      error_frames: all
+
+dbc:
+  - vehicle.dbc
+
+filters: []
+
+recording:
+  enabled: false
+  path: pcan-capture.jsonl
+  filtered_only: true
+
+visualization:
+  history_samples: 10000
+  plot_window_seconds: 30
+  autoscale: true
+
+periodic:
+  - name: EngineData
+    channel: pcan
+    id: "0x100"
+    data: "01 D2 04 FB 00 00 00 00"
+    period_ms: 100
+    initial_delay_ms: 0
+    enabled: false
+    brs: false
