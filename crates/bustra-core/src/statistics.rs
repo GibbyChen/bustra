@@ -32,7 +32,14 @@ pub struct FrameStats {
     pub minimum_period_ns: Option<u64>,
     pub maximum_period_ns: Option<u64>,
     pub average_period_ns: Option<f64>,
+    /// Population standard deviation of observed periods.
+    pub period_jitter_ns: Option<f64>,
     pub last_data: Vec<u8>,
+    /// Bits changed between the two most recent frames.
+    pub last_changed_bit_mask: Vec<u8>,
+    /// Bits observed changing at least once during this session.
+    pub ever_changed_bit_mask: Vec<u8>,
+    period_m2: f64,
 }
 
 impl FrameStats {
@@ -45,7 +52,11 @@ impl FrameStats {
             minimum_period_ns: None,
             maximum_period_ns: None,
             average_period_ns: None,
+            period_jitter_ns: None,
             last_data: frame.data.clone(),
+            last_changed_bit_mask: vec![0; frame.data.len()],
+            ever_changed_bit_mask: vec![0; frame.data.len()],
+            period_m2: 0.0,
         }
     }
 
@@ -53,11 +64,16 @@ impl FrameStats {
         if frame.timestamp_ns >= self.last_timestamp_ns {
             let period = (frame.timestamp_ns - self.last_timestamp_ns) as u64;
             let previous_period_count = self.count.saturating_sub(1);
-            self.average_period_ns =
-                Some(self.average_period_ns.map_or(period as f64, |average| {
-                    (average * previous_period_count as f64 + period as f64)
-                        / (previous_period_count + 1) as f64
-                }));
+            let new_period_count = previous_period_count + 1;
+            let period = period as f64;
+            let previous_average = self.average_period_ns.unwrap_or(period);
+            let delta = period - previous_average;
+            let average = previous_average + delta / new_period_count as f64;
+            let delta_after = period - average;
+            self.period_m2 += delta * delta_after;
+            self.average_period_ns = Some(average);
+            self.period_jitter_ns = Some((self.period_m2 / new_period_count as f64).sqrt());
+            let period = period as u64;
             self.last_period_ns = Some(period);
             self.minimum_period_ns =
                 Some(self.minimum_period_ns.map_or(period, |old| old.min(period)));
@@ -66,6 +82,16 @@ impl FrameStats {
             self.last_timestamp_ns = frame.timestamp_ns;
         }
         self.count += 1;
+        let changed_length = self.last_data.len().max(frame.data.len());
+        self.last_changed_bit_mask.resize(changed_length, 0);
+        self.ever_changed_bit_mask.resize(changed_length, 0);
+        for index in 0..changed_length {
+            let previous = self.last_data.get(index).copied().unwrap_or(0);
+            let current = frame.data.get(index).copied().unwrap_or(0);
+            let changed = previous ^ current;
+            self.last_changed_bit_mask[index] = changed;
+            self.ever_changed_bit_mask[index] |= changed;
+        }
         self.last_data.clone_from(&frame.data);
     }
 
@@ -138,8 +164,11 @@ mod tests {
         assert_eq!(entry.minimum_period_ns, Some(100_000_000));
         assert_eq!(entry.maximum_period_ns, Some(200_000_000));
         assert_eq!(entry.average_period_ns, Some(150_000_000.0));
+        assert_eq!(entry.period_jitter_ns, Some(50_000_000.0));
         assert!((entry.frequency_hz().unwrap() - 6.666_666).abs() < 0.000_01);
         assert_eq!(entry.last_data, vec![3]);
+        assert_eq!(entry.last_changed_bit_mask, vec![1]);
+        assert_eq!(entry.ever_changed_bit_mask, vec![3]);
     }
 
     #[test]

@@ -510,6 +510,10 @@ impl App {
                 stats
                     .frequency_hz()
                     .map_or_else(|| "-".to_owned(), |value| format!("{value:.2}")),
+                stats
+                    .period_jitter_ns
+                    .map_or_else(|| "-".to_owned(), |value| format!("{:.3}", value / 1e6)),
+                hex_data(&stats.last_changed_bit_mask),
                 hex_data(&stats.last_data),
             ])
         });
@@ -523,6 +527,8 @@ impl App {
                 Constraint::Length(10),
                 Constraint::Length(10),
                 Constraint::Length(10),
+                Constraint::Length(10),
+                Constraint::Length(14),
                 Constraint::Min(12),
             ],
         )
@@ -534,6 +540,8 @@ impl App {
             "Count",
             "Period ms",
             "Hz",
+            "Jitter ms",
+            "Changed",
             "Last data",
         ]))
         .block(Block::default().borders(Borders::ALL).title(" Messages "));
