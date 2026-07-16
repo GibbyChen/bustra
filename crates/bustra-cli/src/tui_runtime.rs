@@ -572,7 +572,7 @@ fn diagnose_send_error(error: &BusError, snapshot: Option<&ControllerSnapshot>) 
             (counters.tx.to_string(), counters.rx.to_string())
         });
     format!(
-        "{raw_error}; SocketCAN TX queue is full (ENOBUFS); controller state={state}, TEC={tec}, REC={rec}; transmitted frames are not completing. Check for another active node providing ACK, matching bitrate/sample point, wiring, common ground, and termination. For a single-adapter test, apply controller hardware loopback; socket local_echo does not provide CAN ACK"
+        "{raw_error}; TX queue full (ENOBUFS), state={state}, TEC={tec}, REC={rec}; frames are not completing; check ACK and bus configuration"
     )
 }
 
@@ -1101,7 +1101,7 @@ periodic:
     }
 
     #[test]
-    fn diagnoses_enobufs_with_controller_state_and_loopback_guidance() {
+    fn diagnoses_enobufs_concisely_with_controller_state() {
         let error = BusError::Io {
             interface: "can0".to_owned(),
             source: std::io::Error::from_raw_os_error(LINUX_ENOBUFS),
@@ -1116,8 +1116,9 @@ periodic:
         assert!(message.contains("TEC=128"));
         assert!(message.contains("REC=0"));
         assert!(message.contains("ACK"));
-        assert!(message.contains("hardware loopback"));
-        assert!(message.contains("local_echo does not provide CAN ACK"));
+        assert!(message.contains("bus configuration"));
+        assert!(!message.contains("hardware loopback"));
+        assert!(!message.contains("local_echo"));
     }
 
     #[test]
