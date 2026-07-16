@@ -10,7 +10,7 @@ Bustra 是一个面向 Linux、无屏测试台架和自动化环境的 CAN/CAN F
 - DBC Intel/Motorola、signed/unsigned、缩放、枚举、常见 multiplexing 编解码。
 - 原始帧和 DBC 信号发送、无漂移周期发送、多报文/多通道 Restbus。
 - JSONL v1 日志、离线过滤查看和变速回放。
-- 硬件内部、Socket receive-own、vcan、外部回显四类 loopback 测试路径。
+- Controller ctrlmode、Socket receive-own、vcan、外部回显四类 loopback 测试路径。
 - YAML 工程配置，控制器和每个 socket 的行为独立配置。
 - Trace、Messages、Signals、Plots、Send、Controller 六视图 TUI；DBC 数值信号实时折线图。
 
@@ -32,7 +32,7 @@ sudo ./scripts/setup-vcan.sh vcan0
 ./target/release/bustra interfaces
 ```
 
-## PCAN 与控制器配置
+## CAN 控制器配置
 
 查看当前设备、状态、bit timing constant 和 ctrlmode 能力，不会改变硬件：
 
@@ -69,7 +69,7 @@ bustra loopback test --interface vcan0 --mode socket --count 10
 # 独立 Tx/Rx socket 验证 vcan
 bustra loopback test --interface vcan0 --mode virtual --count 10
 
-# 临时启用控制器硬件内部回环，测试后恢复原 ctrlmode 和链路状态
+# 临时启用 controller loopback；具体 ACK 语义由设备和驱动决定
 bustra loopback test --interface can0 --mode hardware --count 10
 
 # 禁止本地回显，等待外部节点/线束把探测帧回送
@@ -77,8 +77,63 @@ bustra loopback test --interface can0 --mode external --timeout 2s
 ```
 
 项目 channel 下的 `socket` 可分别配置 `local_echo`、`receive_own_messages`、`join_filters` 和
-`error_frames: none|all`。这些是 socket 行为，不等同于控制器 hardware loopback；尤其
+`error_frames: none|all`。这些是 socket 行为，不等同于 controller loopback；尤其
 `local_echo` 只控制本机回显可见性，不能在物理 CAN 上提供 ACK。
+
+## CAN 运行模型与故障排查
+
+### ACK、自动重发与 ENOBUFS
+
+物理 CAN 发送节点会在 ACK slot 检查是否有其他活动节点确认帧。对端不需要运行应用层
+“回复”程序：只要 bit timing 一致、正确接收了有效帧，CAN 控制器就会自动产生 ACK。
+
+没有 ACK 时，控制器通常会自动重发，TEC 随发送错误增长，并可能依次进入
+ERROR-WARNING、ERROR-PASSIVE 和 BUS-OFF。未完成的帧持续占用设备和 SocketCAN TX queue；
+队列满后，应用的 `send()` 收到 errno 105/ENOBUFS。此错误表示发送队列已满，不是系统内存
+不足。增大 `txqueuelen` 只能延后报错，不能解决 ACK、bit timing、接线或终端问题。
+
+`one_shot` 可以禁止无限重发，但没有 ACK 时帧仍未成功发送；`restart_ms` 只负责 BUS-OFF
+后的自动恢复，也不能替代 ACK。
+
+### Loopback 与本地回显
+
+| 路径 | 发生位置 | 物理 CAN 是否仍需 ACK |
+| --- | --- | --- |
+| SocketCAN `local_echo` | Linux CAN 栈把已发送帧分发给本机 socket | 是 |
+| `receive_own_messages` | 允许发送 socket 接收自己的 local echo | 是 |
+| `vcan` | 完全虚拟的 CAN 设备 | 无物理总线，不需要 |
+| Controller `loopback` | 由具体 CAN 控制器和驱动解释 ctrlmode | 不能只凭 `<LOOPBACK>` 判断 |
+| External echo | 外部节点收到后再发送一帧 | 是 |
+
+因此，`local_echo: true` 只影响本机能否观察发送帧，不会在物理总线上产生 ACK。真正的
+ACK-free internal loopback 必须由控制器和驱动明确实现；Bustra 不能仅根据内核报告的
+`CAN_CTRLMODE_LOOPBACK` 推断该能力。
+
+### 驱动差异示例：peak_usb
+
+经典 PCAN-USB 的 Linux `peak_usb` 驱动把 `CAN_CTRLMODE_LOOPBACK` 映射为发送帧上的
+`PCAN_USB_TX_SRR`（self-reception request），用于把发送帧作为接收记录返回；它不是一个
+通用的 ACK-free internal loopback 保证。即使 `ip` 显示 `<LOOPBACK>`，单适配器且没有其他
+节点 ACK 时仍可能出现 TEC 增长、ERROR-PASSIVE 和 ENOBUFS。实现可参考
+[Linux `pcan_usb.c`](https://github.com/torvalds/linux/blob/master/drivers/net/can/usb/peak_usb/pcan_usb.c)。
+
+单节点纯仿真优先使用 `vcan`。需要验证真实适配器发送时，应连接至少一个 bit timing 一致的
+活动 CAN 节点，并检查共地和正确终端；对端只需正确接收即可自动 ACK，不需要主动回发应用帧。
+
+### 排查顺序
+
+```bash
+bustra link show can0
+bustra link capabilities can0
+ip -details -statistics link show can0
+```
+
+1. 查看 controller state、TEC/REC、BUS-OFF 和 TX dropped；TEC 高而 REC 低通常指向发送侧
+   未收到 ACK 或 bit timing 不匹配。
+2. 确认所有节点的 bitrate、sample point 和 CAN FD data timing 一致。
+3. 检查 CAN_H/CAN_L、共地和总线两端终端电阻。
+4. 确认至少有另一个活动节点能接收并 ACK；单节点仿真改用 `vcan`。
+5. 修复总线后重新 Apply/拉起接口，再确认 TEC 下降且发送能够完成。
 
 ## CLI 快速开始
 
@@ -179,8 +234,8 @@ Periodic、CAN FD、BRS、周期、初始延时和次数属性；工程中当前
 条目会自动载入，但不会在打开 TUI 时自动发送。切换 CAN FD 属性前会检查设备能力、实际
 socket 和 controller FD mode；不满足条件时保持 Classical CAN 并直接显示原因。发送失败时
 Send 页保留内核原始错误，并针对接口 DOWN、BUS-OFF 和 FD 配置不匹配给出诊断提示。
-errno 105/ENOBUFS 还会显示实时 controller state、TEC/REC，并提示检查 ACK 节点、bit timing、
-接线/共地/终端电阻，以及单适配器测试所需的 hardware loopback；各周期任务独立显示
+errno 105/ENOBUFS 还会简要显示实时 controller state、TEC/REC，并提示检查 ACK 和总线配置；
+详细原理和排查步骤见“CAN 运行模型与故障排查”。各周期任务独立显示
 Running/Completed/Stopped/Failed、发送次数和错过 deadline 数。
 
 Controller 页根据驱动报告的能力开放 nominal/data timing、终端电阻和 controller modes。

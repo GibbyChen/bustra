@@ -4,7 +4,7 @@
 
 ## 问题与现场证据
 
-单 PCAN 硬件内部 loopback 测试暴露了三个相关问题：
+单 PCAN controller loopback 测试暴露了三个相关问题：
 
 1. 周期发送前只刷新 Send 页持有的 `ChannelView`，Controller 页仍显示旧的
    `ControllerSnapshot`；两页还分别使用 `error-passive` 和 `ErrorPassive` 两种文本格式。
@@ -97,7 +97,7 @@ TUI 处理一个事件时同时更新 Send channel 和 Controller snapshot，不
 - TEC 和 REC，无法读取时显示 unknown；
 - TX queue 已满且帧未完成发送；
 - 检查 ACK 节点、bitrate/sample point、接线、共地和终端电阻；
-- 单适配器测试必须真正 Apply hardware loopback，`local_echo` 不能替代 ACK。
+- `local_echo` 不能替代物理 CAN ACK；controller loopback 是否能脱离 ACK 取决于具体驱动。
 
 周期任务保持现有失败语义：本次 send 失败后进入 Failed 并停止，不自动增加 qlen、不自动
 改变 loopback、one-shot 或 presume-ack。
@@ -135,3 +135,16 @@ Controller editor 增加 `set_project_draft(config, applied_at_start)`：
 验证结果：`cargo fmt --all --check`、workspace Clippy `-D warnings`、workspace 全目标测试和
 release build 全部通过；共 109 项测试通过，1 项需要预先配置 `vcan0` 的集成测试被忽略。
 生成的可执行文件为 `target/release/bustra`。整个自动验证过程未修改 `can0`。
+
+## 后续现场修正
+
+应用工程配置后，现场 `can0` 已明确显示 `<LOOPBACK>`，但仍为 ERROR-PASSIVE、TEC 128、
+REC 0，并继续产生 ENOBUFS。Linux `peak_usb` 源码表明经典 PCAN-USB 将
+`CAN_CTRLMODE_LOOPBACK` 映射为每个发送帧的 `PCAN_USB_TX_SRR`（self-reception request），
+而不是一个通用的 ACK-free internal loopback 保证。因此，原设计中“真正 Apply hardware
+loopback 即可完成单适配器测试”的推断不成立。
+
+后续行为由
+`docs/superpowers/specs/2026-07-17-can-loopback-help-concise-enobufs-design.md` 修正：TUI 只显示
+简短现场诊断；README 解释 ACK、self-reception、local echo、vcan 和驱动差异。真实适配器
+无其他 ACK 节点时不再建议依赖 `<LOOPBACK>`，单节点纯仿真使用 `vcan`。

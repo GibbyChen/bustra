@@ -60,7 +60,8 @@
 
 明确区分以下模式：
 
-1. `hardware-internal`：控制器内部 loopback，通过 CAN ctrlmode；仅硬件/驱动支持时可用。
+1. `controller-loopback`：通过 CAN ctrlmode 请求 loopback；具体是 ACK-free internal loopback
+   还是 self-reception 由硬件/驱动决定，不能只凭 capability bit 推断。
 2. `local-echo`：`CAN_RAW_LOOPBACK`，使本机其他 socket 看到发送报文；默认开启。
 3. `receive-own`：`CAN_RAW_RECV_OWN_MSGS`，发送 socket 自己也收到本地 echo。
 4. `virtual`：使用 `vcan` 的确定性软件回环，适合 CI 和无总线测试。
@@ -212,7 +213,8 @@ TUI 新增：
 
 - `CAP_NET_ADMIN` 缺失时，状态读取仍工作，配置命令提示所需权限。
 - 修改真实控制器前输出 diff；不支持的 ctrlmode 在 apply 前失败。
-- hardware loopback 不支持时不会自动替换为 local echo；用户必须显式选择软件模式。
+- controller loopback 不支持时不会自动替换为 local echo；用户必须显式选择软件模式。
+- 驱动报告支持 loopback 只表示接受该 ctrlmode，不等价于承诺无外部 ACK 也能完成发送。
 - bridge/reflect 默认单向，并强制 hop/速率保护。
 - 真实错误注入、无限周期发送和全方向回放有醒目确认参数及速率上限。
 - TUI 退出恢复终端，应用退出取消调度、刷新日志，并尽力恢复临时控制器状态。
