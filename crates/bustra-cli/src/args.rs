@@ -440,7 +440,7 @@ pub struct ReplayArgs {
 
 #[derive(Debug, Args)]
 pub struct TuiArgs {
-    /// YAML project file providing channel, DBC and recording defaults.
+    /// YAML project providing channel, controller, DBC, recording, plot and send defaults.
     #[arg(short, long)]
     pub project: Option<PathBuf>,
     /// Apply the first project channel's controller settings before opening CAN sockets.

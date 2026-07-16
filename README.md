@@ -23,7 +23,9 @@ cargo build --release
 ./target/release/bustra --help
 ```
 
-程序不会自动提权，也不会在普通 capture/send/tui 命令中修改网络接口。只有显式执行 `link set/apply/up/down/restart` 和 hardware loopback 测试时才会改控制器。创建测试用 `vcan0`：
+程序不会自动提权，也不会在普通 capture/send/tui 命令中修改网络接口。只有显式执行
+`link set/apply/up/down/restart`、hardware loopback 测试或 `tui --apply` 时才会改控制器。
+创建测试用 `vcan0`：
 
 ```bash
 sudo ./scripts/setup-vcan.sh vcan0
@@ -74,7 +76,9 @@ bustra loopback test --interface can0 --mode hardware --count 10
 bustra loopback test --interface can0 --mode external --timeout 2s
 ```
 
-项目 channel 下的 `socket` 可分别配置 `local_echo`、`receive_own_messages`、`join_filters` 和 `error_frames: none|all`。这些是 socket 行为，不等同于控制器 hardware loopback。
+项目 channel 下的 `socket` 可分别配置 `local_echo`、`receive_own_messages`、`join_filters` 和
+`error_frames: none|all`。这些是 socket 行为，不等同于控制器 hardware loopback；尤其
+`local_echo` 只控制本机回显可见性，不能在物理 CAN 上提供 ACK。
 
 ## CLI 快速开始
 
@@ -142,6 +146,7 @@ bustra replay run.jsonl --interface vcan0 --direction any
 ```bash
 bustra tui --interface vcan0 --dbc examples/vehicle.dbc --output tui.jsonl
 bustra tui --project examples/project.yaml --history-samples 10000 --plot-window 30s
+sudo bustra tui --project examples/pcan-classic.yaml --apply
 ```
 
 常用按键：
@@ -173,8 +178,10 @@ controller mode 及 local echo 状态。Send 页支持多条报文及名称、ID
 Periodic、CAN FD、BRS、周期、初始延时和次数属性；工程中当前通道已启用的 `periodic`
 条目会自动载入，但不会在打开 TUI 时自动发送。切换 CAN FD 属性前会检查设备能力、实际
 socket 和 controller FD mode；不满足条件时保持 Classical CAN 并直接显示原因。发送失败时
-Send 页保留内核原始错误，并针对接口 DOWN、BUS-OFF 和 FD 配置不匹配给出诊断提示；各周期
-任务独立显示 Running/Completed/Stopped/Failed、发送次数和错过 deadline 数。
+Send 页保留内核原始错误，并针对接口 DOWN、BUS-OFF 和 FD 配置不匹配给出诊断提示。
+errno 105/ENOBUFS 还会显示实时 controller state、TEC/REC，并提示检查 ACK 节点、bit timing、
+接线/共地/终端电阻，以及单适配器测试所需的 hardware loopback；各周期任务独立显示
+Running/Completed/Stopped/Failed、发送次数和错过 deadline 数。
 
 Controller 页根据驱动报告的能力开放 nominal/data timing、终端电阻和 controller modes。
 顶部 Status 表集中显示 interface、driver、link、controller state、TEC 和 REC；驱动没有
@@ -192,13 +199,23 @@ Socket 模式相互独立，修改 FD mode 后如需发送 FD 帧，仍须使用
 
 `examples/project.yaml` 固定用于 `vcan0` 仿真；连接 PCAN 时请使用
 `examples/pcan-classic.yaml`，或通过 `--interface can0` 显式覆盖接口。
-TUI 不会隐式修改真实控制器参数，使用 PCAN 工程前先执行
-`bustra link apply --project examples/pcan-classic.yaml`。旧版 `f` 快捷键已由 Send 属性编辑
-替代；在该 Classic-only PCAN 上选中 `can_fd` 后按 `Space`，会明确提示硬件不支持 CAN FD。
+普通 `tui --project` 不会隐式修改真实控制器参数，而是把首个 channel 的 controller 配置
+载入 Controller 页草稿，可查看差异后在页面中 Apply。需要在启动时一次性应用配置时使用：
+
+```bash
+sudo bustra tui --project examples/pcan-classic.yaml --apply
+```
+
+`--apply` 会先验证并应用 controller，再打开收发 socket；工程没有 controller 配置时直接
+返回明确错误。旧版 `f` 快捷键已由 Send 属性编辑替代；在 Classic-only PCAN 上选中
+`can_fd` 后按 `Space`，会明确提示硬件不支持 CAN FD。
 
 ## YAML 工程
 
-[示例工程](examples/project.yaml)保存通道、DBC、过滤器、记录策略和周期帧。相对路径以工程文件所在目录为基准。显式命令行参数覆盖工程值：
+[示例工程](examples/project.yaml)保存通道、DBC、过滤器、记录策略、可视化参数和周期帧。
+加载工程时，interface、FD socket、socket 行为、DBC、recording、visualization 和 periodic
+配置直接用于本次会话；controller 表示期望的硬件配置，普通 TUI 只载入草稿，显式
+`--apply` 才在启动时写入设备。相对路径以工程文件所在目录为基准。显式命令行参数覆盖工程值：
 
 ```bash
 bustra capture --project examples/project.yaml --count 20

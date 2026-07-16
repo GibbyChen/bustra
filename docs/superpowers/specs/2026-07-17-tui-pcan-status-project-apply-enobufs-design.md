@@ -122,3 +122,16 @@ Controller editor 增加 `set_project_draft(config, applied_at_start)`：
 - 运行 workspace tests、Clippy `-D warnings`、格式检查和 release build。
 - 真实 PCAN 验证由用户显式执行；自动测试不修改当前 `can0`。
 
+## 实施记录
+
+2026-07-17 已按本设计完成：
+
+- `c1aa436`：记录设计；
+- `eeacddb`：Core 提供统一 controller state label 和底层 errno；
+- `36cba31`：TUI 使用原子 `ChannelStatus` 同步 Send/Controller，并载入工程草稿；
+- `b4bb348`：增加 `tui --apply`，在 socket 打开前显式应用工程 controller；
+- `afe23d5`：补充 ENOBUFS 实时控制器诊断。
+
+验证结果：`cargo fmt --all --check`、workspace Clippy `-D warnings`、workspace 全目标测试和
+release build 全部通过；共 109 项测试通过，1 项需要预先配置 `vcan0` 的集成测试被忽略。
+生成的可执行文件为 `target/release/bustra`。整个自动验证过程未修改 `can0`。
