@@ -75,6 +75,21 @@ pub enum ControllerState {
     Unknown,
 }
 
+impl ControllerState {
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::ErrorActive => "error-active",
+            Self::ErrorWarning => "error-warning",
+            Self::ErrorPassive => "error-passive",
+            Self::BusOff => "bus-off",
+            Self::Stopped => "stopped",
+            Self::Sleeping => "sleeping",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BitTiming {
     pub bitrate: u32,
@@ -605,6 +620,17 @@ pub fn sample_point_to_permille(value: f64) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn controller_state_labels_are_stable_and_user_facing() {
+        assert_eq!(ControllerState::ErrorActive.label(), "error-active");
+        assert_eq!(ControllerState::ErrorWarning.label(), "error-warning");
+        assert_eq!(ControllerState::ErrorPassive.label(), "error-passive");
+        assert_eq!(ControllerState::BusOff.label(), "bus-off");
+        assert_eq!(ControllerState::Stopped.label(), "stopped");
+        assert_eq!(ControllerState::Sleeping.label(), "sleeping");
+        assert_eq!(ControllerState::Unknown.label(), "unknown");
+    }
 
     fn timing_limits() -> BitTimingLimits {
         BitTimingLimits {
