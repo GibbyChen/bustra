@@ -11,8 +11,7 @@ use ratatui::{
 };
 
 use crate::{
-    ChannelView, centered_rect, controller_state_label, format_channel_constraint, on_off,
-    selected_row_style, yes_no,
+    ChannelView, centered_rect, format_channel_constraint, on_off, selected_row_style, yes_no,
 };
 
 const PROPERTIES: [SendProperty; 13] = [
@@ -450,7 +449,7 @@ impl SendEditor {
                         capabilities.interface,
                         capabilities.driver.as_deref().unwrap_or("unknown"),
                         if capabilities.link_up { "UP" } else { "DOWN" },
-                        controller_state_label(capabilities.controller_state),
+                        capabilities.controller_state.label(),
                     )),
                     Line::from(format!(
                         "socket={} FD-capable={} mode={} echo={}{}",

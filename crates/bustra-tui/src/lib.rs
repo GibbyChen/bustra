@@ -7,7 +7,7 @@ use std::{collections::VecDeque, io, time::Duration};
 
 use bustra_core::{
     CanFrame, CanId, ChannelCapabilities, ChannelConstraint, ControllerConfig, ControllerSnapshot,
-    ControllerState, Direction, FrameStatistics,
+    Direction, FrameStatistics,
 };
 use crossterm::event::{Event, EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use futures_util::StreamExt;
@@ -136,7 +136,14 @@ pub enum RuntimeEvent {
         decoded: Option<DecodedMessageView>,
     },
     DecodeError(String),
-    Channel(ChannelView),
+    ChannelStatus {
+        channel: ChannelView,
+        controller: ControllerSnapshot,
+    },
+    ControllerProject {
+        config: ControllerConfig,
+        applied_at_start: bool,
+    },
     Status {
         dropped_events: u64,
         recording: bool,
@@ -145,8 +152,8 @@ pub enum RuntimeEvent {
     SendError(SendFailureView),
     SendSucceeded(u64),
     SendTaskStatus(SendTaskStatusView),
-    ControllerSnapshot(ControllerSnapshot),
     ControllerApplied {
+        channel: Option<ChannelView>,
         snapshot: ControllerSnapshot,
         changes: usize,
         warnings: Vec<String>,
@@ -277,7 +284,20 @@ impl App {
             RuntimeEvent::DecodeError(error) => {
                 self.record_error("DBC", error);
             }
-            RuntimeEvent::Channel(channel) => self.channel = Some(channel),
+            RuntimeEvent::ChannelStatus {
+                channel,
+                controller,
+            } => {
+                self.channel = Some(channel);
+                self.controller_editor.set_snapshot(controller);
+            }
+            RuntimeEvent::ControllerProject {
+                config,
+                applied_at_start,
+            } => {
+                self.controller_editor
+                    .set_project_draft(config, applied_at_start);
+            }
             RuntimeEvent::Status {
                 dropped_events,
                 recording,
@@ -313,14 +333,15 @@ impl App {
                 }
                 self.send_editor.apply_task_status(status);
             }
-            RuntimeEvent::ControllerSnapshot(snapshot) => {
-                self.controller_editor.set_snapshot(snapshot);
-            }
             RuntimeEvent::ControllerApplied {
+                channel,
                 snapshot,
                 changes,
                 warnings,
             } => {
+                if let Some(channel) = channel {
+                    self.channel = Some(channel);
+                }
                 self.controller_editor.applied(snapshot, changes, &warnings);
             }
             RuntimeEvent::ControllerError(error) => {
@@ -1053,18 +1074,6 @@ const fn on_off(value: bool) -> &'static str {
     if value { "on" } else { "off" }
 }
 
-const fn controller_state_label(state: ControllerState) -> &'static str {
-    match state {
-        ControllerState::ErrorActive => "error-active",
-        ControllerState::ErrorWarning => "error-warning",
-        ControllerState::ErrorPassive => "error-passive",
-        ControllerState::BusOff => "bus-off",
-        ControllerState::Stopped => "stopped",
-        ControllerState::Sleeping => "sleeping",
-        ControllerState::Unknown => "unknown",
-    }
-}
-
 pub async fn run(
     events: mpsc::Receiver<RuntimeEvent>,
     commands: mpsc::Sender<UserCommand>,
@@ -1218,7 +1227,7 @@ fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {
 
 #[cfg(test)]
 mod tests {
-    use bustra_core::{CanId, Direction};
+    use bustra_core::{CanId, ControllerState, Direction, ErrorCounters};
     use ratatui::{Terminal, backend::TestBackend};
 
     use super::*;
@@ -1569,7 +1578,10 @@ mod tests {
             tab: CONTROLLER_TAB,
             ..App::default()
         };
-        app.apply_runtime_event(RuntimeEvent::ControllerSnapshot(test_controller()));
+        app.apply_runtime_event(RuntimeEvent::ChannelStatus {
+            channel: test_channel(true, true, true),
+            controller: test_controller(),
+        });
 
         assert_eq!(app.handle_key(key(KeyCode::Char(' '))), None);
         assert!(app.paused_trace.is_none());
@@ -1586,11 +1598,36 @@ mod tests {
     #[test]
     fn channel_event_exposes_actual_send_target() {
         let mut app = App::default();
-        app.apply_runtime_event(RuntimeEvent::Channel(test_channel(true, false, true)));
+        app.apply_runtime_event(RuntimeEvent::ChannelStatus {
+            channel: test_channel(true, false, true),
+            controller: test_controller(),
+        });
         let channel = app.channel.as_ref().unwrap();
         assert_eq!(channel.capabilities.interface, "vcan0");
         assert!(!channel.capabilities.fd_socket);
         assert!(channel.local_echo);
+    }
+
+    #[test]
+    fn channel_status_updates_send_and_controller_from_one_snapshot() {
+        let mut app = App::default();
+        let mut controller = test_controller();
+        controller.state = ControllerState::ErrorPassive;
+        controller.error_counters = Some(ErrorCounters { tx: 128, rx: 0 });
+        let mut channel = test_channel(false, false, false);
+        channel.capabilities.controller_state = controller.state;
+
+        app.apply_runtime_event(RuntimeEvent::ChannelStatus {
+            channel,
+            controller,
+        });
+
+        app.tab = SEND_TAB;
+        assert!(rendered(&app).0.contains("controller=error-passive"));
+        app.tab = CONTROLLER_TAB;
+        let controller_text = rendered(&app).0;
+        assert!(controller_text.contains("error-passive"));
+        assert!(controller_text.contains("128"));
     }
 
     #[test]

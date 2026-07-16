@@ -125,6 +125,15 @@ impl ControllerEditor {
         }
     }
 
+    pub(crate) fn set_project_draft(&mut self, config: ControllerConfig, applied_at_start: bool) {
+        self.draft = config;
+        self.status = Some(if applied_at_start {
+            "project configuration applied at startup".to_owned()
+        } else {
+            "project draft loaded".to_owned()
+        });
+    }
+
     pub(crate) fn applied(
         &mut self,
         snapshot: ControllerSnapshot,
@@ -236,7 +245,7 @@ impl ControllerEditor {
                 snapshot.interface.clone(),
                 snapshot.driver.as_deref().unwrap_or("unknown").to_owned(),
                 if snapshot.is_up { "UP" } else { "DOWN" }.to_owned(),
-                format!("{:?}", snapshot.state),
+                snapshot.state.label().to_owned(),
                 tec,
                 rec,
             ])],
@@ -737,6 +746,36 @@ mod tests {
 
         editor.handle_key(KeyCode::Char('x'));
         assert_eq!(editor.draft, ControllerConfig::default());
+    }
+
+    #[test]
+    fn loads_project_controller_values_as_a_visible_draft() {
+        let mut editor = ControllerEditor::default();
+        editor.set_snapshot(snapshot());
+        editor.set_project_draft(
+            ControllerConfig {
+                bitrate: Some(250_000),
+                up: Some(true),
+                ..ControllerConfig::default()
+            },
+            false,
+        );
+
+        assert_eq!(editor.draft.bitrate, Some(250_000));
+        assert_eq!(editor.draft.up, Some(true));
+        assert_eq!(editor.status.as_deref(), Some("project draft loaded"));
+    }
+
+    #[test]
+    fn marks_project_draft_as_applied_at_startup() {
+        let mut editor = ControllerEditor::default();
+        editor.set_snapshot(snapshot());
+        editor.set_project_draft(ControllerConfig::default(), true);
+
+        assert_eq!(
+            editor.status.as_deref(),
+            Some("project configuration applied at startup")
+        );
     }
 
     #[test]
