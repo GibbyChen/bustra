@@ -56,3 +56,15 @@ README 增加 `CAN 运行模型与故障排查`，包含：
 - 非 ENOBUFS 错误继续原样透传；
 - 运行格式检查、workspace Clippy、workspace 全目标测试和 release build；
 - 自动验证不修改真实 CAN 接口。
+
+## 实施记录
+
+2026-07-17 已完成：
+
+- `3515f09`：记录本设计；
+- `cca3650`：精简 ENOBUFS TUI 诊断并更新单元测试；
+- `7bc8e09`：README 增加通用 CAN 排障章节，并修正旧设计中的 loopback 语义。
+
+`cargo fmt --all --check`、workspace Clippy `-D warnings`、workspace 全目标测试和 release build
+全部通过；109 项测试通过，1 项要求预先配置 `vcan0` 的集成测试被忽略。release 可执行文件为
+`target/release/bustra`。用户修改的 PCAN YAML 和抓包文件未纳入提交，验证未操作真实 `can0`。
