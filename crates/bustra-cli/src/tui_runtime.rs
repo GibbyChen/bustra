@@ -5,7 +5,7 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use bustra_core::{
     Bus, CanFrame, ChannelCapabilities, ControllerConfig, ControllerEditCapabilities,
     ControllerSnapshot, ControllerState, Direction, FileLogWriter, FrameKind, PeriodicSchedule,
@@ -34,6 +34,8 @@ struct ResolvedOptions {
     socket: SocketConfig,
     plot: PlotConfig,
     send_messages: Vec<SendMessageConfig>,
+    project_controller: Option<ControllerConfig>,
+    apply_controller: bool,
 }
 
 struct ActiveSchedule {
@@ -41,15 +43,33 @@ struct ActiveSchedule {
     schedule: PeriodicSchedule,
 }
 
+struct RefreshedController {
+    channel: ChannelView,
+    snapshot: ControllerSnapshot,
+}
+
 pub async fn run(args: TuiArgs) -> Result<()> {
     let options = resolve_options(args)?;
     let database = options.dbc.as_ref().map(Database::load).transpose()?;
-    let controller = controller_snapshot(&options.interface).with_context(|| {
-        format!(
-            "failed to inspect CAN controller `{}` before TUI startup",
-            options.interface
-        )
-    })?;
+    let applied_at_start = options.apply_controller;
+    let controller = if applied_at_start {
+        let interface = options.interface.clone();
+        let config = options
+            .project_controller
+            .clone()
+            .context("--apply requires controller settings in the first project channel")?;
+        tokio::task::spawn_blocking(move || apply_controller_from_tui(&interface, &config))
+            .await
+            .context("project controller apply task failed before TUI startup")??
+            .snapshot
+    } else {
+        controller_snapshot(&options.interface).with_context(|| {
+            format!(
+                "failed to inspect CAN controller `{}` before TUI startup",
+                options.interface
+            )
+        })?
+    };
     let channel = channel_view(&controller, options.fd, options.socket.local_echo);
     let (initial_receiver, initial_sender) = open_runtime_sockets(&options)?;
     let mut receiver = Some(initial_receiver);
@@ -77,13 +97,21 @@ pub async fn run(args: TuiArgs) -> Result<()> {
     let (event_sender, event_receiver) = mpsc::channel(2_048);
     let (command_sender, mut command_receiver) = mpsc::channel(32);
     event_sender
-        .send(RuntimeEvent::Channel(channel))
-        .await
-        .context("TUI event channel closed during channel setup")?;
-    event_sender
-        .send(RuntimeEvent::ControllerSnapshot(controller))
+        .send(RuntimeEvent::ChannelStatus {
+            channel,
+            controller,
+        })
         .await
         .context("TUI event channel closed during controller setup")?;
+    if let Some(config) = options.project_controller.clone() {
+        event_sender
+            .send(RuntimeEvent::ControllerProject {
+                config,
+                applied_at_start,
+            })
+            .await
+            .context("TUI event channel closed during project setup")?;
+    }
     event_sender
         .send(RuntimeEvent::Status {
             dropped_events: 0,
@@ -176,17 +204,16 @@ pub async fn run(args: TuiArgs) -> Result<()> {
                         };
                         match result {
                             Ok(Ok(applied)) => {
-                                if reopen_error.is_none() {
-                                    let _ = event_sender
-                                        .send(RuntimeEvent::Channel(channel_view(
+                                let channel = reopen_error.is_none().then(|| {
+                                    channel_view(
                                             &applied.snapshot,
                                             options.fd,
                                             options.socket.local_echo,
-                                        )))
-                                        .await;
-                                }
+                                        )
+                                });
                                 let _ = event_sender
                                     .send(RuntimeEvent::ControllerApplied {
+                                        channel,
                                         snapshot: applied.snapshot,
                                         changes: applied.changes,
                                         warnings: applied.warnings,
@@ -405,9 +432,9 @@ async fn start_periodic(
             return;
         }
     };
-    if let Some(channel) = refresh_channel(options) {
-        let constraints = channel.capabilities.send_constraints(frame.is_fd);
-        let _ = events.send(RuntimeEvent::Channel(channel)).await;
+    if let Some(refreshed) = refresh_controller(options) {
+        let constraints = refreshed.channel.capabilities.send_constraints(frame.is_fd);
+        publish_channel_status(events, refreshed).await;
         if !constraints.is_empty() {
             send_failure(events, entry_id, None, constraints).await;
             return;
@@ -464,9 +491,9 @@ async fn transmit(
             return Ok(false);
         }
     };
-    if let Some(channel) = refresh_channel(options) {
-        let constraints = channel.capabilities.send_constraints(frame.is_fd);
-        let _ = events.send(RuntimeEvent::Channel(channel)).await;
+    if let Some(refreshed) = refresh_controller(options) {
+        let constraints = refreshed.channel.capabilities.send_constraints(frame.is_fd);
+        publish_channel_status(events, refreshed).await;
         if !constraints.is_empty() {
             send_failure(events, request.entry_id, None, constraints).await;
             return Ok(false);
@@ -483,12 +510,12 @@ async fn transmit(
         return Ok(false);
     };
     if let Err(error) = sender.send(&frame).await {
-        let refreshed = refresh_channel(options);
-        let constraints = refreshed.as_ref().map_or_else(Vec::new, |channel| {
-            channel.capabilities.send_constraints(frame.is_fd)
+        let refreshed = refresh_controller(options);
+        let constraints = refreshed.as_ref().map_or_else(Vec::new, |refreshed| {
+            refreshed.channel.capabilities.send_constraints(frame.is_fd)
         });
-        if let Some(channel) = refreshed {
-            let _ = events.send(RuntimeEvent::Channel(channel)).await;
+        if let Some(refreshed) = refreshed {
+            publish_channel_status(events, refreshed).await;
         }
         send_failure(
             events,
@@ -580,15 +607,12 @@ async fn publish_controller_refresh(
 ) {
     match controller_snapshot(&options.interface) {
         Ok(snapshot) => {
+            let channel = channel_view(&snapshot, options.fd, options.socket.local_echo);
             let _ = events
-                .send(RuntimeEvent::Channel(channel_view(
-                    &snapshot,
-                    options.fd,
-                    options.socket.local_echo,
-                )))
-                .await;
-            let _ = events
-                .send(RuntimeEvent::ControllerSnapshot(snapshot))
+                .send(RuntimeEvent::ChannelStatus {
+                    channel,
+                    controller: snapshot,
+                })
                 .await;
         }
         Err(error) => {
@@ -608,13 +632,26 @@ fn channel_view(snapshot: &ControllerSnapshot, fd_socket: bool, local_echo: bool
     }
 }
 
-fn refresh_channel(options: &ResolvedOptions) -> Option<ChannelView> {
-    controller_snapshot(&options.interface)
-        .ok()
-        .map(|snapshot| channel_view(&snapshot, options.fd, options.socket.local_echo))
+fn refresh_controller(options: &ResolvedOptions) -> Option<RefreshedController> {
+    let snapshot = controller_snapshot(&options.interface).ok()?;
+    let channel = channel_view(&snapshot, options.fd, options.socket.local_echo);
+    Some(RefreshedController { channel, snapshot })
+}
+
+async fn publish_channel_status(
+    events: &mpsc::Sender<RuntimeEvent>,
+    refreshed: RefreshedController,
+) {
+    let _ = events
+        .send(RuntimeEvent::ChannelStatus {
+            channel: refreshed.channel,
+            controller: refreshed.snapshot,
+        })
+        .await;
 }
 
 fn resolve_options(args: TuiArgs) -> Result<ResolvedOptions> {
+    let apply_controller = args.apply;
     let project = args.project.as_ref().map(load_project).transpose()?;
     if let Some(project) = &project {
         for warning in project.warnings() {
@@ -624,6 +661,10 @@ fn resolve_options(args: TuiArgs) -> Result<ResolvedOptions> {
     let project_channel = project
         .as_ref()
         .and_then(|project| project.channels.first());
+    let project_controller = first_project_controller(project.as_ref());
+    if apply_controller && project_controller.is_none() {
+        bail!("--apply requires controller settings in the first project channel");
+    }
     let send_messages = project
         .as_ref()
         .map_or_else(Vec::new, project_send_messages);
@@ -668,7 +709,16 @@ fn resolve_options(args: TuiArgs) -> Result<ResolvedOptions> {
         socket,
         plot,
         send_messages,
+        project_controller,
+        apply_controller,
     })
+}
+
+fn first_project_controller(project: Option<&ProjectConfig>) -> Option<ControllerConfig> {
+    project
+        .and_then(|project| project.channels.first())
+        .map(|channel| channel.controller.clone())
+        .filter(|controller| !controller.is_empty())
 }
 
 fn project_send_messages(project: &ProjectConfig) -> Vec<SendMessageConfig> {
@@ -789,6 +839,7 @@ mod tests {
         assert!(
             resolve_options(TuiArgs {
                 project: None,
+                apply: false,
                 interface: None,
                 fd: false,
                 dbc: None,
@@ -799,6 +850,53 @@ mod tests {
             })
             .is_err()
         );
+    }
+
+    #[test]
+    fn apply_requires_project_controller_settings() {
+        let error = resolve_options(TuiArgs {
+            project: None,
+            apply: true,
+            interface: Some("can0".to_owned()),
+            fd: false,
+            dbc: None,
+            output: None,
+            history_samples: None,
+            plot_window: None,
+            autoscale: None,
+        })
+        .err()
+        .expect("--apply without project controller settings must fail");
+
+        assert!(
+            error
+                .to_string()
+                .contains("--apply requires controller settings")
+        );
+    }
+
+    #[test]
+    fn extracts_first_project_controller_as_tui_draft() {
+        let project = parse_project(
+            r#"
+channels:
+  - name: primary
+    interface: can0
+    controller:
+      bitrate: 500000
+      restart_ms: 100
+      modes:
+        loopback: true
+      up: true
+"#,
+        )
+        .unwrap();
+
+        let controller = first_project_controller(Some(&project)).unwrap();
+        assert_eq!(controller.bitrate, Some(500_000));
+        assert_eq!(controller.restart_ms, Some(100));
+        assert_eq!(controller.modes.get(&ControllerMode::Loopback), Some(&true));
+        assert_eq!(controller.up, Some(true));
     }
 
     #[test]
@@ -842,6 +940,8 @@ periodic:
             socket: SocketConfig::default(),
             plot: PlotConfig::default(),
             send_messages: Vec::new(),
+            project_controller: None,
+            apply_controller: false,
         };
         let request = PeriodicSendRequest {
             frame: SendRequest {
@@ -894,6 +994,8 @@ periodic:
             socket: SocketConfig::default(),
             plot: PlotConfig::default(),
             send_messages: Vec::new(),
+            project_controller: None,
+            apply_controller: false,
         };
         let request = SendRequest {
             entry_id: 17,

@@ -443,6 +443,9 @@ pub struct TuiArgs {
     /// YAML project file providing channel, DBC and recording defaults.
     #[arg(short, long)]
     pub project: Option<PathBuf>,
+    /// Apply the first project channel's controller settings before opening CAN sockets.
+    #[arg(long, requires = "project")]
+    pub apply: bool,
     /// SocketCAN interface; overrides the first project channel.
     #[arg(short, long)]
     pub interface: Option<String>,
@@ -669,5 +672,25 @@ mod tests {
             ])
             .is_err()
         );
+    }
+
+    #[test]
+    fn parses_tui_project_apply() {
+        let cli = Cli::try_parse_from([
+            "bustra",
+            "tui",
+            "--project",
+            "examples/pcan-classic.yaml",
+            "--apply",
+        ])
+        .unwrap();
+        let Command::Tui(args) = cli.command else {
+            panic!("expected tui command");
+        };
+        assert_eq!(
+            args.project.as_deref(),
+            Some(std::path::Path::new("examples/pcan-classic.yaml"))
+        );
+        assert!(args.apply);
     }
 }
