@@ -7,7 +7,7 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use bustra_core::{
-    Bus, CanFrame, ChannelCapabilities, ControllerConfig, ControllerEditCapabilities,
+    Bus, BusError, CanFrame, ChannelCapabilities, ControllerConfig, ControllerEditCapabilities,
     ControllerSnapshot, ControllerState, Direction, FileLogWriter, FrameKind, PeriodicSchedule,
     ProjectConfig, SessionHeader, SocketConfig, load_project,
 };
@@ -25,6 +25,7 @@ use tokio::sync::mpsc;
 use crate::{args::TuiArgs, display};
 
 const SOCKET_RECONNECT_DELAY: Duration = Duration::from_secs(1);
+const LINUX_ENOBUFS: i32 = 105;
 
 struct ResolvedOptions {
     interface: String,
@@ -514,16 +515,14 @@ async fn transmit(
         let constraints = refreshed.as_ref().map_or_else(Vec::new, |refreshed| {
             refreshed.channel.capabilities.send_constraints(frame.is_fd)
         });
+        let error_message = diagnose_send_error(
+            &error,
+            refreshed.as_ref().map(|refreshed| &refreshed.snapshot),
+        );
         if let Some(refreshed) = refreshed {
             publish_channel_status(events, refreshed).await;
         }
-        send_failure(
-            events,
-            request.entry_id,
-            Some(error.to_string()),
-            constraints,
-        )
-        .await;
+        send_failure(events, request.entry_id, Some(error_message), constraints).await;
         return Ok(false);
     }
     if let Some(recorder) = recorder {
@@ -558,6 +557,23 @@ async fn send_failure(
             constraints,
         }))
         .await;
+}
+
+fn diagnose_send_error(error: &BusError, snapshot: Option<&ControllerSnapshot>) -> String {
+    let raw_error = error.to_string();
+    if error.raw_os_error() != Some(LINUX_ENOBUFS) {
+        return raw_error;
+    }
+
+    let state = snapshot.map_or("unknown", |snapshot| snapshot.state.label());
+    let (tec, rec) = snapshot
+        .and_then(|snapshot| snapshot.error_counters.as_ref())
+        .map_or(("unknown".to_owned(), "unknown".to_owned()), |counters| {
+            (counters.tx.to_string(), counters.rx.to_string())
+        });
+    format!(
+        "{raw_error}; SocketCAN TX queue is full (ENOBUFS); controller state={state}, TEC={tec}, REC={rec}; transmitted frames are not completing. Check for another active node providing ACK, matching bitrate/sample point, wiring, common ground, and termination. For a single-adapter test, apply controller hardware loopback; socket local_echo does not provide CAN ACK"
+    )
 }
 
 async fn wait_for_deadline(deadline: Option<Instant>) {
@@ -815,7 +831,38 @@ fn now_ns() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bustra_core::{CanId, ControllerMode, parse_project};
+    use bustra_core::{CanId, ControllerMode, ErrorCounters, parse_project};
+
+    fn test_controller_snapshot(state: ControllerState) -> ControllerSnapshot {
+        ControllerSnapshot {
+            interface: "can0".to_owned(),
+            index: 1,
+            driver: None,
+            parent_bus: None,
+            parent_device: None,
+            is_virtual: false,
+            is_up: true,
+            mtu: Some(16),
+            state,
+            clock_hz: None,
+            restart_ms: Some(100),
+            bit_timing: None,
+            bit_timing_limits: None,
+            data_bit_timing: None,
+            data_bit_timing_limits: None,
+            error_counters: None,
+            termination_ohms: None,
+            can_fd_capable: false,
+            modes: ControllerMode::ALL
+                .into_iter()
+                .map(|mode| bustra_core::ControllerModeStatus {
+                    mode,
+                    enabled: false,
+                    support: bustra_core::CapabilitySupport::Unknown,
+                })
+                .collect(),
+        }
+    }
 
     #[test]
     fn builds_valid_raw_send_frames() {
@@ -1036,34 +1083,7 @@ periodic:
 
     #[test]
     fn automatic_restart_only_targets_non_down_bus_off_apply() {
-        let mut snapshot = ControllerSnapshot {
-            interface: "can0".to_owned(),
-            index: 1,
-            driver: None,
-            parent_bus: None,
-            parent_device: None,
-            is_virtual: false,
-            is_up: true,
-            mtu: Some(16),
-            state: ControllerState::BusOff,
-            clock_hz: None,
-            restart_ms: Some(100),
-            bit_timing: None,
-            bit_timing_limits: None,
-            data_bit_timing: None,
-            data_bit_timing_limits: None,
-            error_counters: None,
-            termination_ohms: None,
-            can_fd_capable: false,
-            modes: ControllerMode::ALL
-                .into_iter()
-                .map(|mode| bustra_core::ControllerModeStatus {
-                    mode,
-                    enabled: false,
-                    support: bustra_core::CapabilitySupport::Unknown,
-                })
-                .collect(),
-        };
+        let mut snapshot = test_controller_snapshot(ControllerState::BusOff);
         assert!(should_auto_restart(&ControllerConfig::default(), &snapshot));
         assert!(!should_auto_restart(
             &ControllerConfig {
@@ -1078,5 +1098,32 @@ periodic:
             &ControllerConfig::default(),
             &snapshot
         ));
+    }
+
+    #[test]
+    fn diagnoses_enobufs_with_controller_state_and_loopback_guidance() {
+        let error = BusError::Io {
+            interface: "can0".to_owned(),
+            source: std::io::Error::from_raw_os_error(LINUX_ENOBUFS),
+        };
+        let mut snapshot = test_controller_snapshot(ControllerState::ErrorPassive);
+        snapshot.error_counters = Some(ErrorCounters { tx: 128, rx: 0 });
+
+        let message = diagnose_send_error(&error, Some(&snapshot));
+
+        assert!(message.contains("ENOBUFS"));
+        assert!(message.contains("state=error-passive"));
+        assert!(message.contains("TEC=128"));
+        assert!(message.contains("REC=0"));
+        assert!(message.contains("ACK"));
+        assert!(message.contains("hardware loopback"));
+        assert!(message.contains("local_echo does not provide CAN ACK"));
+    }
+
+    #[test]
+    fn preserves_non_enobufs_send_errors() {
+        let error = BusError::InvalidFrame("bad frame".to_owned());
+
+        assert_eq!(diagnose_send_error(&error, None), error.to_string());
     }
 }
