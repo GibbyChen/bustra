@@ -8,7 +8,9 @@ pub use controller::{
 };
 
 use std::{
-    fs, io,
+    fs,
+    future::Future,
+    io,
     path::Path,
     sync::atomic::{AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
@@ -111,20 +113,23 @@ fn configure_socket<S: SocketOptions>(socket: &S, config: &SocketConfig) -> io::
 #[async_trait]
 impl Bus for SocketCanBus {
     async fn receive(&mut self) -> Result<CanFrame, BusError> {
-        let timestamp_ns = now_ns();
         let frame = match &self.socket {
             SocketKind::Classic(socket) => {
-                let frame = socket.read_frame().await.map_err(|source| BusError::Io {
-                    interface: self.interface.clone(),
-                    source,
-                })?;
+                let (frame, timestamp_ns) = receive_timestamped(socket.read_frame())
+                    .await
+                    .map_err(|source| BusError::Io {
+                        interface: self.interface.clone(),
+                        source,
+                    })?;
                 from_classic_frame(frame, timestamp_ns, &self.interface)?
             }
             SocketKind::Fd(socket) => {
-                let frame = socket.read_frame().await.map_err(|source| BusError::Io {
-                    interface: self.interface.clone(),
-                    source,
-                })?;
+                let (frame, timestamp_ns) = receive_timestamped(socket.read_frame())
+                    .await
+                    .map_err(|source| BusError::Io {
+                        interface: self.interface.clone(),
+                        source,
+                    })?;
                 from_any_frame(frame, timestamp_ns, &self.interface)?
             }
         };
@@ -182,6 +187,14 @@ impl Bus for SocketCanBus {
             dropped_events: 0,
         }
     }
+}
+
+async fn receive_timestamped<T, F>(future: F) -> io::Result<(T, i64)>
+where
+    F: Future<Output = io::Result<T>>,
+{
+    let frame = future.await?;
+    Ok((frame, now_ns()))
 }
 
 fn to_classic_frame(frame: &CanFrame) -> Result<SocketFrame, BusError> {
@@ -407,5 +420,17 @@ mod tests {
         assert!(decoded.bit_rate_switch);
         assert!(decoded.error_state_indicator);
         assert_eq!(decoded.data, frame.data);
+    }
+
+    #[tokio::test]
+    async fn receive_timestamp_is_sampled_after_the_frame_future_completes() {
+        let (completed_ns, timestamp_ns) = receive_timestamped(async {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            Ok(now_ns())
+        })
+        .await
+        .unwrap();
+
+        assert!(timestamp_ns >= completed_ns);
     }
 }
