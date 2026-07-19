@@ -260,6 +260,7 @@ pub(crate) struct SendEditor {
     focus: SendFocus,
     input: Option<PropertyInput>,
     error: Option<String>,
+    pending_local_error: Option<String>,
     status: Option<String>,
     next_entry_id: u64,
 }
@@ -290,6 +291,7 @@ impl SendEditor {
             focus: SendFocus::Messages,
             input: None,
             error: None,
+            pending_local_error: None,
             status: None,
         }
     }
@@ -298,7 +300,24 @@ impl SendEditor {
         self.input.is_some() || self.error.is_some()
     }
 
+    pub(crate) fn is_text_editing(&self) -> bool {
+        self.input.is_some()
+    }
+
+    pub(crate) fn take_local_error(&mut self) -> Option<String> {
+        self.pending_local_error.take()
+    }
+
     pub(crate) fn operation_error(&mut self, entry_id: Option<u64>, error: String) {
+        self.set_operation_error(entry_id, error);
+    }
+
+    fn local_operation_error(&mut self, entry_id: Option<u64>, error: String) {
+        self.pending_local_error = Some(error.clone());
+        self.set_operation_error(entry_id, error);
+    }
+
+    fn set_operation_error(&mut self, entry_id: Option<u64>, error: String) {
         if let Some(message) = entry_id.and_then(|id| self.message_mut(id)) {
             if !message.is_running() {
                 message.state = SendTaskState::Failed;
@@ -623,14 +642,14 @@ impl SendEditor {
 
     fn delete_selected(&mut self) {
         if self.messages[self.selected_message].is_running() {
-            self.operation_error(
+            self.local_operation_error(
                 None,
                 "stop the periodic task before deleting this message".to_owned(),
             );
             return;
         }
         if self.messages.len() == 1 {
-            self.operation_error(
+            self.local_operation_error(
                 None,
                 "the Send view must keep at least one message".to_owned(),
             );
@@ -652,18 +671,18 @@ impl SendEditor {
         }
         let message = &self.messages[self.selected_message];
         if message.is_running() {
-            self.operation_error(
+            self.local_operation_error(
                 None,
                 "stop the periodic task before editing its properties".to_owned(),
             );
             return;
         }
         if property.is_runtime() {
-            self.operation_error(None, format!("{} is read-only", property.label()));
+            self.local_operation_error(None, format!("{} is read-only", property.label()));
             return;
         }
         if self.property_support(property, message) != "editable" {
-            self.operation_error(
+            self.local_operation_error(
                 None,
                 format!("{} is inactive in Manual mode", property.label()),
             );
@@ -687,7 +706,7 @@ impl SendEditor {
         self.focus = SendFocus::Properties;
         let property = PROPERTIES[self.selected_property];
         if self.messages[self.selected_message].is_running() {
-            self.operation_error(
+            self.local_operation_error(
                 None,
                 "stop the periodic task before editing its properties".to_owned(),
             );
@@ -705,7 +724,7 @@ impl SendEditor {
                 let enabling = !self.messages[self.selected_message].config.is_fd;
                 if enabling {
                     if let Some(error) = fd_enable_error(channel) {
-                        self.operation_error(None, error);
+                        self.local_operation_error(None, error);
                         return;
                     }
                     self.messages[self.selected_message].config.is_fd = true;
@@ -718,13 +737,16 @@ impl SendEditor {
             SendProperty::Brs => {
                 let config = &mut self.messages[self.selected_message].config;
                 if !config.is_fd {
-                    self.operation_error(None, "BRS requires CAN FD".to_owned());
+                    self.local_operation_error(None, "BRS requires CAN FD".to_owned());
                     return;
                 }
                 config.bit_rate_switch = !config.bit_rate_switch;
             }
             _ => {
-                self.operation_error(None, format!("{} requires text editing", property.label()));
+                self.local_operation_error(
+                    None,
+                    format!("{} requires text editing", property.label()),
+                );
                 return;
             }
         }
@@ -738,7 +760,7 @@ impl SendEditor {
             KeyCode::Enter => {
                 let input = self.input.take().expect("input exists");
                 if let Err(error) = self.commit_input(input.property, &input.value, channel) {
-                    self.operation_error(None, error);
+                    self.local_operation_error(None, error);
                 }
             }
             KeyCode::Backspace => {
@@ -833,7 +855,7 @@ impl SendEditor {
     fn send_selected(&mut self) -> SendKeyResult {
         let message = &self.messages[self.selected_message];
         if let Err(error) = validate_message(message, false) {
-            self.operation_error(None, error);
+            self.local_operation_error(None, error);
             return SendKeyResult::Handled;
         }
         SendKeyResult::Action(SendAction::Send(message.send_request()))
@@ -845,14 +867,14 @@ impl SendEditor {
             return SendKeyResult::Action(SendAction::Stop(message.entry_id));
         }
         if message.config.mode != SendMode::Periodic {
-            self.operation_error(
+            self.local_operation_error(
                 None,
                 "set mode to Periodic before starting a task".to_owned(),
             );
             return SendKeyResult::Handled;
         }
         if let Err(error) = validate_message(message, true) {
-            self.operation_error(None, error);
+            self.local_operation_error(None, error);
             return SendKeyResult::Handled;
         }
         let request = PeriodicSendRequest {

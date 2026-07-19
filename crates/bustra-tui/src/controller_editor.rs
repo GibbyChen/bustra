@@ -108,11 +108,20 @@ pub(crate) struct ControllerEditor {
     applying: bool,
     status: Option<String>,
     error: Option<String>,
+    pending_local_error: Option<String>,
 }
 
 impl ControllerEditor {
     pub(crate) fn has_modal(&self) -> bool {
         self.error.is_some() || self.input.is_some() || self.confirmation.is_some()
+    }
+
+    pub(crate) fn is_text_editing(&self) -> bool {
+        self.input.is_some()
+    }
+
+    pub(crate) fn take_local_error(&mut self) -> Option<String> {
+        self.pending_local_error.take()
     }
 
     pub(crate) fn set_snapshot(&mut self, snapshot: ControllerSnapshot) {
@@ -154,6 +163,15 @@ impl ControllerEditor {
     }
 
     pub(crate) fn operation_error(&mut self, error: String) {
+        self.set_operation_error(error);
+    }
+
+    fn local_operation_error(&mut self, error: String) {
+        self.pending_local_error = Some(error.clone());
+        self.set_operation_error(error);
+    }
+
+    fn set_operation_error(&mut self, error: String) {
         self.applying = false;
         self.confirmation = None;
         self.input = None;
@@ -340,7 +358,7 @@ impl ControllerEditor {
             KeyCode::Enter => {
                 let input = self.input.take().expect("input exists");
                 if let Err(error) = self.commit_input(input.field, &input.value) {
-                    self.operation_error(error);
+                    self.local_operation_error(error);
                 }
             }
             KeyCode::Backspace => {
@@ -360,7 +378,7 @@ impl ControllerEditor {
 
     fn edit_selected(&mut self) {
         let Some(snapshot) = &self.snapshot else {
-            self.operation_error("controller snapshot is unavailable".to_owned());
+            self.local_operation_error("controller snapshot is unavailable".to_owned());
             return;
         };
         let field = FIELDS[self.selected];
@@ -381,7 +399,7 @@ impl ControllerEditor {
 
     fn toggle_selected(&mut self) {
         let Some(snapshot) = &self.snapshot else {
-            self.operation_error("controller snapshot is unavailable".to_owned());
+            self.local_operation_error("controller snapshot is unavailable".to_owned());
             return;
         };
         let field = FIELDS[self.selected];
@@ -399,7 +417,7 @@ impl ControllerEditor {
                 self.draft.modes.insert(mode, value);
             }
             _ => {
-                self.operation_error("selected property requires numeric editing".to_owned());
+                self.local_operation_error("selected property requires numeric editing".to_owned());
                 return;
             }
         }
@@ -408,12 +426,12 @@ impl ControllerEditor {
 
     fn preview_apply(&mut self) {
         let Some(snapshot) = &self.snapshot else {
-            self.operation_error("controller snapshot is unavailable".to_owned());
+            self.local_operation_error("controller snapshot is unavailable".to_owned());
             return;
         };
         let capabilities = ControllerEditCapabilities::from_controller(snapshot);
         if let Err(error) = capabilities.validate_config(snapshot, &self.draft) {
-            self.operation_error(format!("controller draft is invalid: {error}"));
+            self.local_operation_error(format!("controller draft is invalid: {error}"));
             return;
         }
         let diff = ControllerDiff::between(snapshot, &self.draft);
@@ -475,7 +493,7 @@ impl ControllerEditor {
     }
 
     fn unsupported_message(&mut self, field: ControllerField) {
-        self.operation_error(format!(
+        self.local_operation_error(format!(
             "controller property `{}` is unsupported",
             field.label()
         ));

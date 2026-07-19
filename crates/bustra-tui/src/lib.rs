@@ -449,30 +449,37 @@ impl App {
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
             return Some(UserCommand::Quit);
         }
-        if key.code == KeyCode::Char('q') {
-            return Some(UserCommand::Quit);
-        }
         if self.show_error_log {
+            if key.code == KeyCode::Char('q') {
+                return Some(UserCommand::Quit);
+            }
             if matches!(key.code, KeyCode::Char('!') | KeyCode::Esc | KeyCode::Enter) {
                 self.show_error_log = false;
             }
             return None;
+        }
+        if let Some(editor) = self.editor {
+            return self.handle_editor_key(editor, key.code);
+        }
+        if self.tab == CONTROLLER_TAB && self.controller_editor.is_text_editing() {
+            return self.handle_controller_key(key.code);
+        }
+        if self.tab == SEND_TAB && self.send_editor.is_text_editing() {
+            return self.handle_send_key(key.code);
+        }
+        if key.code == KeyCode::Char('q') {
+            return Some(UserCommand::Quit);
         }
         if key.code == KeyCode::Char('!') {
             self.show_help = false;
             self.show_error_log = true;
             return None;
         }
-        if let Some(editor) = self.editor {
-            return self.handle_editor_key(editor, key.code);
-        }
         if self.tab == CONTROLLER_TAB && self.controller_editor.has_modal() {
-            let result = self.controller_editor.handle_key(key.code);
-            return controller_command(result);
+            return self.handle_controller_key(key.code);
         }
         if self.tab == SEND_TAB && self.send_editor.has_modal() {
-            let result = self.send_editor.handle_key(key.code, self.channel.as_ref());
-            return send_command(result);
+            return self.handle_send_key(key.code);
         }
         match key.code {
             KeyCode::Tab => {
@@ -492,12 +499,8 @@ impl App {
                 self.show_help = false;
                 None
             }
-            key if self.tab == CONTROLLER_TAB => {
-                controller_command(self.controller_editor.handle_key(key))
-            }
-            key if self.tab == SEND_TAB => {
-                send_command(self.send_editor.handle_key(key, self.channel.as_ref()))
-            }
+            key if self.tab == CONTROLLER_TAB => self.handle_controller_key(key),
+            key if self.tab == SEND_TAB => self.handle_send_key(key),
             KeyCode::Char(' ') => {
                 if self.paused_trace.is_some() {
                     self.paused_trace = None;
@@ -570,6 +573,22 @@ impl App {
             }
             _ => None,
         }
+    }
+
+    fn handle_controller_key(&mut self, key: KeyCode) -> Option<UserCommand> {
+        let result = self.controller_editor.handle_key(key);
+        if let Some(error) = self.controller_editor.take_local_error() {
+            self.record_error("Controller", error);
+        }
+        controller_command(result)
+    }
+
+    fn handle_send_key(&mut self, key: KeyCode) -> Option<UserCommand> {
+        let result = self.send_editor.handle_key(key, self.channel.as_ref());
+        if let Some(error) = self.send_editor.take_local_error() {
+            self.record_error("Send", error);
+        }
+        send_command(result)
     }
 
     fn handle_editor_key(&mut self, editor: Editor, key: KeyCode) -> Option<UserCommand> {
@@ -1434,7 +1453,6 @@ mod tests {
         assert_eq!(app.error_log[1].source, "Runtime");
         assert!(app.error_log[2].message.contains("3 total"));
 
-        app.editor = Some(Editor::Search);
         app.handle_key(key(KeyCode::Char('!')));
         assert!(app.show_error_log);
         let rendered = rendered(&app).0;
@@ -1443,6 +1461,80 @@ mod tests {
         assert!(rendered.contains("receive failed"));
         app.handle_key(key(KeyCode::Char('!')));
         assert!(!app.show_error_log);
+    }
+
+    #[test]
+    fn text_editors_receive_q_and_bang_before_global_shortcuts() {
+        let mut trace = App::default();
+        trace.handle_key(key(KeyCode::Char('/')));
+        assert_eq!(trace.handle_key(key(KeyCode::Char('q'))), None);
+        assert_eq!(trace.handle_key(key(KeyCode::Char('!'))), None);
+        assert_eq!(trace.search, "q!");
+        assert!(!trace.show_error_log);
+        assert_eq!(
+            trace.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+            Some(UserCommand::Quit)
+        );
+
+        let mut send = App {
+            tab: SEND_TAB,
+            ..App::default()
+        };
+        send.handle_key(key(KeyCode::Right));
+        send.handle_key(key(KeyCode::Enter));
+        assert_eq!(send.handle_key(key(KeyCode::Char('q'))), None);
+        assert_eq!(send.handle_key(key(KeyCode::Char('!'))), None);
+        assert!(!send.show_error_log);
+        assert!(rendered(&send).0.contains("Frame 1q!"));
+    }
+
+    #[test]
+    fn q_and_bang_remain_global_outside_text_editing() {
+        let mut app = App::default();
+        assert_eq!(
+            app.handle_key(key(KeyCode::Char('q'))),
+            Some(UserCommand::Quit)
+        );
+
+        let mut app = App::default();
+        assert_eq!(app.handle_key(key(KeyCode::Char('!'))), None);
+        assert!(app.show_error_log);
+    }
+
+    #[test]
+    fn local_send_and_controller_errors_are_retained_in_error_log() {
+        let mut send = App {
+            tab: SEND_TAB,
+            channel: Some(test_channel(false, false, false)),
+            ..App::default()
+        };
+        select_send_fd(&mut send);
+        assert_eq!(send.error_log.len(), 1);
+        assert_eq!(send.error_log[0].source, "Send");
+        assert!(send.error_log[0].message.contains("Classical CAN"));
+        send.handle_key(key(KeyCode::Enter));
+        send.handle_key(key(KeyCode::Char('!')));
+        let send_log = rendered(&send).0;
+        assert!(send_log.contains("[Send]"));
+        assert!(send_log.contains("Classical CAN"));
+
+        let mut controller = App {
+            tab: CONTROLLER_TAB,
+            ..App::default()
+        };
+        controller.handle_key(key(KeyCode::Enter));
+        assert_eq!(controller.error_log.len(), 1);
+        assert_eq!(controller.error_log[0].source, "Controller");
+        assert!(
+            controller.error_log[0]
+                .message
+                .contains("snapshot is unavailable")
+        );
+        controller.handle_key(key(KeyCode::Enter));
+        controller.handle_key(key(KeyCode::Char('!')));
+        let controller_log = rendered(&controller).0;
+        assert!(controller_log.contains("[Controller]"));
+        assert!(controller_log.contains("snapshot is unavailable"));
     }
 
     #[test]
