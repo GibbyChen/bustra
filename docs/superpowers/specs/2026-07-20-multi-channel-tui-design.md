@@ -1,7 +1,7 @@
 # Bustra 多通道 TUI 设计
 
 日期：2026-07-20  
-状态：实施中
+状态：核心实现完成；真实 SocketCAN 多通道验收待接口接入
 
 ## 目标
 
@@ -74,4 +74,3 @@ Footer 继续只显示全局 LIVE/PAUSED、Rx/Tx、Dropped 和 Recording，不�
   单 channel receiver 失败不终止 runtime。
 - 集成测试：两个 PCAN 均为 500 kbit/s 时同时打开 can0/can1，双向发送并确认 Trace、Messages、
   Send target 和 Controller 切换正确，最后检查 TEC/REC 与进程清理。
-

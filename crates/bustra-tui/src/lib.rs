@@ -1086,7 +1086,7 @@ impl App {
         }
         let areas = Layout::default()
             .direction(LayoutDirection::Horizontal)
-            .constraints([Constraint::Length(38), Constraint::Min(30)])
+            .constraints([Constraint::Length(54), Constraint::Min(30)])
             .split(area);
         let rows = self.signal_series.iter().map(|series| {
             Row::new(vec![
@@ -1102,11 +1102,11 @@ impl App {
         let table = Table::new(
             rows,
             [
-                Constraint::Length(10),
+                Constraint::Length(8),
                 Constraint::Length(9),
-                Constraint::Min(12),
+                Constraint::Min(11),
                 Constraint::Length(10),
-                Constraint::Length(7),
+                Constraint::Length(6),
             ],
         )
         .header(Row::new(["Interface", "ID", "Signal", "Latest", "Unit"]))
@@ -2084,8 +2084,8 @@ mod tests {
 
         app.tab = PLOTS_TAB;
         let plots = rendered(&app).0;
-        assert!(plots.contains("can0"));
-        assert!(plots.contains("can1"));
+        assert!(plots.contains("can0"), "{plots}");
+        assert!(plots.contains("can1"), "{plots}");
     }
 
     #[test]

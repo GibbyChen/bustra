@@ -1312,6 +1312,25 @@ periodic:
         assert_eq!(channels[0].send_messages[0].name, "First");
     }
 
+    #[test]
+    fn dual_pcan_example_resolves_two_tui_channels() {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/dual-pcan.yaml");
+        let project = load_project(&path).unwrap();
+
+        let channels = resolve_channels(None, false, Some(&project)).unwrap();
+
+        assert_eq!(channels.len(), 2);
+        assert_eq!(channels[0].name, "pcan_classic");
+        assert_eq!(channels[0].interface, "can0");
+        assert_eq!(channels[1].name, "pcan_fd");
+        assert_eq!(channels[1].interface, "can1");
+        assert_eq!(channels[0].send_messages.len(), 1);
+        assert_eq!(channels[1].send_messages.len(), 1);
+        assert_eq!(channels[0].send_messages[0].name, "ClassicHeartbeat");
+        assert_eq!(channels[1].send_messages[0].name, "FdAdapterHeartbeat");
+        assert!(channels.iter().all(|channel| channel.controller.is_some()));
+    }
+
     #[tokio::test]
     async fn starts_a_valid_periodic_task_without_sending_immediately() {
         let options = test_resolved_channel("powertrain", "bustra-test-missing0");
@@ -1385,6 +1404,33 @@ periodic:
         }
         channels.sort();
         assert_eq!(channels, ["chassis", "powertrain"]);
+    }
+
+    #[tokio::test]
+    async fn receiver_generations_reject_stale_events_per_channel() {
+        let channels = vec![
+            RuntimeChannel {
+                options: test_resolved_channel("powertrain", "missing0"),
+                sender: None,
+                receiver_task: tokio::spawn(pending()),
+                generation: 2,
+            },
+            RuntimeChannel {
+                options: test_resolved_channel("chassis", "missing1"),
+                sender: None,
+                receiver_task: tokio::spawn(pending()),
+                generation: 7,
+            },
+        ];
+
+        assert!(receiver_event_is_current(&channels, "powertrain", 2));
+        assert!(!receiver_event_is_current(&channels, "powertrain", 1));
+        assert!(receiver_event_is_current(&channels, "chassis", 7));
+        assert!(!receiver_event_is_current(&channels, "missing", 0));
+
+        for channel in channels {
+            channel.receiver_task.abort();
+        }
     }
 
     #[tokio::test]

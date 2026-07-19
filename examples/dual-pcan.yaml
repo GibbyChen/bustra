@@ -1,0 +1,71 @@
+version: 1
+
+# Two PCAN adapters connected to the same 500 kbit/s Classical CAN bus.
+# Controller settings are loaded as per-channel drafts unless `tui --apply` is used.
+channels:
+  - name: pcan_classic
+    interface: can0
+    fd: false
+    controller:
+      bitrate: 500000
+      sample_point: 0.875
+      sjw: 1
+      restart_ms: 100
+      up: true
+    socket:
+      local_echo: true
+      receive_own_messages: false
+      join_filters: false
+      error_frames: all
+
+  - name: pcan_fd
+    interface: can1
+    # Keep the FD-capable adapter in Classical mode for this shared-bus example.
+    fd: false
+    controller:
+      bitrate: 500000
+      sample_point: 0.875
+      sjw: 1
+      restart_ms: 100
+      up: true
+    socket:
+      local_echo: true
+      receive_own_messages: false
+      join_filters: false
+      error_frames: all
+
+dbc:
+  - vehicle.dbc
+
+filters: []
+
+recording:
+  enabled: false
+  path: dual-pcan-capture.jsonl
+  filtered_only: true
+
+visualization:
+  history_samples: 10000
+  plot_window_seconds: 30
+  autoscale: true
+
+periodic:
+  - name: ClassicHeartbeat
+    channel: pcan_classic
+    id: "0x601"
+    data: "CA 00 00 00 00 00 00 01"
+    period_ms: 500
+    initial_delay_ms: 0
+    count: 5
+    enabled: true
+    brs: false
+
+  - name: FdAdapterHeartbeat
+    channel: pcan_fd
+    id: "0x602"
+    data: "CA 00 00 00 00 00 00 02"
+    period_ms: 500
+    initial_delay_ms: 250
+    count: 5
+    enabled: true
+    brs: false

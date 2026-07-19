@@ -12,7 +12,7 @@ Bustra 是一个面向 Linux、无屏测试台架和自动化环境的 CAN/CAN F
 - JSONL v1 日志、离线过滤查看和变速回放。
 - Controller ctrlmode、Socket receive-own、vcan、外部回显四类 loopback 测试路径。
 - YAML 工程配置，控制器和每个 socket 的行为独立配置。
-- Trace、Messages、Signals、Plots、Send、Controller 六视图 TUI；DBC 数值信号实时折线图。
+- 多通道 Trace、Messages、Signals、Plots、Send、Controller 六视图 TUI；DBC 数值信号实时折线图。
 
 ## 构建
 
@@ -201,12 +201,14 @@ bustra replay run.jsonl --interface vcan0 --direction any
 ```bash
 bustra tui --interface vcan0 --dbc examples/vehicle.dbc --output tui.jsonl
 bustra tui --project examples/project.yaml --history-samples 10000 --plot-window 30s
+./target/release/bustra tui --project examples/dual-pcan.yaml
 sudo bustra tui --project examples/pcan-classic.yaml --apply
 ```
 
 常用按键：
 
 - `Tab`/`Shift-Tab`：切换视图。
+- `[`/`]`：切换上一个/下一个活动 channel；顶部标题显示 channel name、interface 和序号。
 - `/`：编辑 Trace 搜索；`Enter` 完成。
 - `Space`：暂停/恢复 Trace 呈现，后台统计和记录不会暂停。
 - Messages、Signals 页使用 `Up`/`Down` 选择并高亮当前行。
@@ -220,6 +222,14 @@ sudo bustra tui --project examples/pcan-classic.yaml --apply
 - `?`：帮助，仅显示 Global 和当前视图指令；`!`：查看最近 100 条错误；`q` 或
   `Ctrl-C`：退出。
 
+`tui --project` 会同时打开工程中的全部 channel。Trace、Messages、Signals、Plots 和 recording
+汇聚所有接口；Signals/Plots 使用 interface 作为信号键的一部分，因此两个总线上的相同 CAN ID
+不会串线。Send、Controller、草稿、周期任务和错误弹窗按活动 channel 隔离，所有发送与 Apply
+命令都携带明确的 channel 目标。Footer 的 Rx/Tx 是全部通道的累计值。
+
+显式指定 `--interface` 时保持单通道兼容模式：只选中工程首个 channel，并覆盖其 interface；
+不提供工程时 channel name 使用 interface。`--fd` 会强制所有已选 channel 使用 FD socket。
+
 Messages、Signals、Plots、Send 和 Controller 使用统一的当前行高亮；Trace 搜索和 Send
 属性输入框在编辑期间高亮。
 
@@ -230,7 +240,7 @@ SocketCAN 内核丢帧数，也不是控制器 TEC/REC。
 
 Send 页面会显示实际目标接口、驱动、链路/控制器状态、socket 模式、FD 能力、FD
 controller mode 及 local echo 状态。Send 页支持多条报文及名称、ID、数据、Manual/
-Periodic、CAN FD、BRS、周期、初始延时和次数属性；工程中当前通道已启用的 `periodic`
+Periodic、CAN FD、BRS、周期、初始延时和次数属性；工程中活动通道已启用的 `periodic`
 条目会自动载入，但不会在打开 TUI 时自动发送。切换 CAN FD 属性前会检查设备能力、实际
 socket 和 controller FD mode；不满足条件时保持 Classical CAN 并直接显示原因。发送失败时
 Send 页保留内核原始错误，并针对接口 DOWN、BUS-OFF 和 FD 配置不匹配给出诊断提示。
@@ -241,10 +251,11 @@ Running/Completed/Stopped/Failed、发送次数和错过 deadline 数。
 Controller 页根据驱动报告的能力开放 nominal/data timing、终端电阻和 controller modes。
 顶部 Status 表集中显示 interface、driver、link、controller state、TEC 和 REC；驱动没有
 提供错误计数时 TEC/REC 显示 `unknown`。
-Apply 会展示 diff 和需要临时 DOWN 的字段，确认后应用设置并恢复目标链路状态；没有独立的
+Apply 会展示活动 channel 的 diff 和需要临时 DOWN 的字段，确认后应用设置并恢复目标链路状态；没有独立的
 Restart 操作，Apply 后若控制器仍为 BUS-OFF 会自动恢复。Apply 期间允许接收和绘图暂停。
-runtime 会在 Apply 前释放 Rx/Tx socket，完成后按当前工程配置重新打开；短暂的 Link DOWN
-或 receive I/O 错误不会再关闭 TUI。socket 暂时无法恢复时，TUI 保持运行、每秒自动重试，
+runtime 会在 Apply 前只释放目标 channel 的 Rx/Tx socket，完成后按当前工程配置重新打开；
+其他 channel 独立运行。短暂的 Link DOWN 或 receive I/O 错误不会关闭 TUI，也不会停止其他
+接口。socket 暂时无法恢复时，TUI 保持运行、每秒自动重试，
 并把完整原因写入 `!` 错误日志。
 Controller 页不保留独立 Action 面板，操作错误通过可关闭弹窗完整显示，Apply 失败时保留
 草稿以便修正或重试。全局错误日志同时保留 Dropped、DBC、runtime、Send 和 Controller
@@ -252,23 +263,25 @@ Controller 页不保留独立 Action 面板，操作错误通过可关闭弹窗�
 修改真实接口需要 `CAP_NET_ADMIN`，TUI 不会自动调用 `sudo`。FD controller mode 与当前
 Socket 模式相互独立，修改 FD mode 后如需发送 FD 帧，仍须使用 `channel.fd: true` 重启 TUI。
 
-`examples/project.yaml` 固定用于 `vcan0` 仿真；连接 PCAN 时请使用
-`examples/pcan-classic.yaml`，或通过 `--interface can0` 显式覆盖接口。
-普通 `tui --project` 不会隐式修改真实控制器参数，而是把首个 channel 的 controller 配置
-载入 Controller 页草稿，可查看差异后在页面中 Apply。需要在启动时一次性应用配置时使用：
+`examples/project.yaml` 固定用于 `vcan0` 仿真；单个 PCAN 使用 `examples/pcan-classic.yaml`，
+两个连接在同一 500 kbit/s 总线上的 PCAN 使用 [dual-pcan.yaml](examples/dual-pcan.yaml)。
+也可以通过 `--interface can0` 显式进入单通道覆盖模式。
+普通 `tui --project` 不会隐式修改真实控制器参数，而是把每个 channel 的 controller 配置
+载入各自 Controller 页草稿，可切换 channel 查看差异后分别 Apply。需要在启动时一次性应用
+所有已配置 controller 的已选 channel 时使用：
 
 ```bash
 sudo bustra tui --project examples/pcan-classic.yaml --apply
 ```
 
-`--apply` 会先验证并应用 controller，再打开收发 socket；工程没有 controller 配置时直接
+`--apply` 会逐通道验证并应用 controller，再打开全部收发 socket；工程没有 controller 配置时直接
 返回明确错误。旧版 `f` 快捷键已由 Send 属性编辑替代；在 Classic-only PCAN 上选中
 `can_fd` 后按 `Space`，会明确提示硬件不支持 CAN FD。
 
 ## YAML 工程
 
 [示例工程](examples/project.yaml)保存通道、DBC、过滤器、记录策略、可视化参数和周期帧。
-加载工程时，interface、FD socket、socket 行为、DBC、recording、visualization 和 periodic
+TUI 加载工程时会并发打开全部 channel；interface、FD socket、socket 行为、DBC、recording、visualization 和 periodic
 配置直接用于本次会话；controller 表示期望的硬件配置，普通 TUI 只载入草稿，显式
 `--apply` 才在启动时写入设备。相对路径以工程文件所在目录为基准。显式命令行参数覆盖工程值：
 
