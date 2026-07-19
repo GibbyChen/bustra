@@ -5,6 +5,23 @@
 测试对象：`target/release/bustra`，以及仅用于 Controller Apply 验证的临时 capability 副本  
 结论：118 项中 **PASS 113 / FAIL 4 / BLOCKED 0 / N/A 1**。
 
+修复复测：F1–F4 已在提交 `9ef3c69`、`a24d50d` 中修复，**4/4 PASS，遗留缺陷 0**。
+下方 118 项矩阵保留首次全量测试的原始结果，避免改写缺陷发现证据。
+
+## 0. 缺陷修复复测
+
+| 缺陷 | 状态 | 修复后证据 |
+| --- | --- | --- |
+| F1：编辑态 `q` 退出 | PASS | 真实 tmux PTY 的 Send/Edit name 输入后显示 `Frame 1q!`，session 保持运行；编辑态 `Ctrl-C` 仍正常退出 |
+| F2：编辑态 `!` 打开 Error Log | PASS | 同一 PTY 中 `!` 保留在名称输入框，没有打开 Error Log；Trace/Send 确定性键盘路由测试通过 |
+| F3：本地错误不留存 | PASS | 真实 can0 TUI 中 Send FD guard 留存为 `#0001 [Send] ... Classical CAN only`；Controller `data_bitrate` guard 留存为 `#0001 [Controller] ... unsupported` |
+| F4：receive 时间戳采样过早 | PASS | can1 以 100 ms 周期发送 3 帧、can0 接收时间差为 99.837551 ms 和 100.270133 ms；异步顺序测试保证时间戳在 receive future 完成后采样 |
+
+修复后质量门禁：`cargo fmt --check`、Clippy `-D warnings`、release workspace build 均通过；
+`cargo test --workspace` 为 **113 passed / 0 failed / 1 ignored**。本次复测时 `vcan0` 已不存在，
+因此 ignored vcan 测试不能再次运行，但 F4 已由确定性测试和两个真实 PCAN 的 500 kbit/s 总线覆盖。
+测试后 can0/can1 仍为 `ERROR-ACTIVE`、TEC/REC 0/0，未修改控制器配置，也没有遗留 tmux session。
+
 ## 1. 范围与方法
 
 本轮不只运行现有单元测试，还在真实 PTY 中逐页操作 TUI，覆盖 Global、Trace、Messages、
