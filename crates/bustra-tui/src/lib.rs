@@ -65,7 +65,7 @@ fn help_text(tab: usize) -> String {
         _ => "  No view-specific commands",
     };
     format!(
-        "Global\n  q / Ctrl-C  Quit\n  Tab          Next view\n  Shift-Tab    Previous view\n  ?            Toggle help\n  !            View error log\n  Esc          Close popup\n\n{view} view\n{commands}"
+        "Global\n  q / Ctrl-C  Quit\n  Tab          Next view\n  Shift-Tab    Previous view\n  [ / ]        Previous/next channel\n  ?            Toggle help\n  !            View error log\n  Esc          Close popup\n\n{view} view\n{commands}"
     )
 }
 
@@ -123,6 +123,12 @@ pub struct ChannelView {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TuiChannelConfig {
+    pub name: String,
+    pub send_messages: Vec<SendMessageConfig>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SendFailureView {
     pub entry_id: Option<u64>,
     pub error: Option<String>,
@@ -135,12 +141,17 @@ pub enum RuntimeEvent {
         frame: CanFrame,
         decoded: Option<DecodedMessageView>,
     },
-    DecodeError(String),
+    DecodeError {
+        channel: String,
+        error: String,
+    },
     ChannelStatus {
-        channel: ChannelView,
+        channel: String,
+        view: ChannelView,
         controller: ControllerSnapshot,
     },
     ControllerProject {
+        channel: String,
         config: ControllerConfig,
         applied_at_start: bool,
     },
@@ -149,25 +160,56 @@ pub enum RuntimeEvent {
         recording: bool,
     },
     Error(String),
-    SendError(SendFailureView),
-    SendSucceeded(u64),
-    SendTaskStatus(SendTaskStatusView),
+    ChannelError {
+        channel: String,
+        error: String,
+    },
+    SendError {
+        channel: String,
+        failure: SendFailureView,
+    },
+    SendSucceeded {
+        channel: String,
+        entry_id: u64,
+    },
+    SendTaskStatus {
+        channel: String,
+        status: SendTaskStatusView,
+    },
     ControllerApplied {
-        channel: Option<ChannelView>,
+        channel: String,
+        view: Option<ChannelView>,
         snapshot: ControllerSnapshot,
         changes: usize,
         warnings: Vec<String>,
     },
-    ControllerError(String),
+    ControllerError {
+        channel: String,
+        error: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum UserCommand {
-    Send(SendRequest),
-    PeriodicStart(PeriodicSendRequest),
-    PeriodicStop(u64),
-    ControllerRefresh,
-    ControllerApply(ControllerConfig),
+    Send {
+        channel: String,
+        request: SendRequest,
+    },
+    PeriodicStart {
+        channel: String,
+        request: PeriodicSendRequest,
+    },
+    PeriodicStop {
+        channel: String,
+        entry_id: u64,
+    },
+    ControllerRefresh {
+        channel: String,
+    },
+    ControllerApply {
+        channel: String,
+        config: ControllerConfig,
+    },
     Quit,
 }
 
@@ -179,6 +221,7 @@ struct TraceEntry {
 
 #[derive(Debug, Clone)]
 struct SignalSeries {
+    interface: String,
     id: CanId,
     message: String,
     signal: String,
@@ -195,7 +238,7 @@ struct ErrorLogEntry {
 
 impl SignalSeries {
     fn label(&self) -> String {
-        format!("{}.{}", self.message, self.signal)
+        format!("{}:{}.{}", self.interface, self.message, self.signal)
     }
 
     fn latest(&self) -> Option<f64> {
@@ -208,12 +251,39 @@ enum Editor {
     Search,
 }
 
+#[derive(Debug, Clone)]
+struct LatestDecoded {
+    interface: String,
+    id: CanId,
+    message: DecodedMessageView,
+}
+
+struct TuiChannelState {
+    name: String,
+    view: Option<ChannelView>,
+    last_send_error: Option<String>,
+    send_editor: SendEditor,
+    controller_editor: ControllerEditor,
+}
+
+impl TuiChannelState {
+    fn new(config: TuiChannelConfig) -> Self {
+        Self {
+            name: config.name,
+            view: None,
+            last_send_error: None,
+            send_editor: SendEditor::new(config.send_messages),
+            controller_editor: ControllerEditor::default(),
+        }
+    }
+}
+
 struct App {
     tab: usize,
     trace: VecDeque<TraceEntry>,
     paused_trace: Option<Vec<TraceEntry>>,
     statistics: FrameStatistics,
-    latest_decoded: Vec<(CanId, DecodedMessageView)>,
+    latest_decoded: Vec<LatestDecoded>,
     signal_series: Vec<SignalSeries>,
     selected_message: usize,
     selected_signal_row: usize,
@@ -230,10 +300,8 @@ struct App {
     footer_animation: u8,
     error_sequence: u64,
     error_log: VecDeque<ErrorLogEntry>,
-    channel: Option<ChannelView>,
-    last_send_error: Option<String>,
-    send_editor: SendEditor,
-    controller_editor: ControllerEditor,
+    channels: Vec<TuiChannelState>,
+    active_channel: usize,
 }
 
 impl Default for App {
@@ -249,6 +317,24 @@ impl App {
     }
 
     fn with_config(plot_config: PlotConfig, send_messages: Vec<SendMessageConfig>) -> Self {
+        Self::with_channels(
+            plot_config,
+            vec![TuiChannelConfig {
+                name: "default".to_owned(),
+                send_messages,
+            }],
+        )
+    }
+
+    fn with_channels(plot_config: PlotConfig, channels: Vec<TuiChannelConfig>) -> Self {
+        let channels = if channels.is_empty() {
+            vec![TuiChannelConfig {
+                name: "default".to_owned(),
+                send_messages: Vec::new(),
+            }]
+        } else {
+            channels
+        };
         Self {
             tab: 0,
             trace: VecDeque::with_capacity(TRACE_CAPACITY),
@@ -271,31 +357,35 @@ impl App {
             footer_animation: 0,
             error_sequence: 0,
             error_log: VecDeque::with_capacity(ERROR_LOG_CAPACITY),
-            channel: None,
-            last_send_error: None,
-            send_editor: SendEditor::new(send_messages),
-            controller_editor: ControllerEditor::default(),
+            channels: channels.into_iter().map(TuiChannelState::new).collect(),
+            active_channel: 0,
         }
     }
 
     fn apply_runtime_event(&mut self, event: RuntimeEvent) {
         match event {
             RuntimeEvent::Frame { frame, decoded } => self.push_frame(frame, decoded),
-            RuntimeEvent::DecodeError(error) => {
-                self.record_error("DBC", error);
+            RuntimeEvent::DecodeError { channel, error } => {
+                self.record_channel_error("DBC", &channel, error);
             }
             RuntimeEvent::ChannelStatus {
                 channel,
+                view,
                 controller,
             } => {
-                self.channel = Some(channel);
-                self.controller_editor.set_snapshot(controller);
+                let index = self.ensure_channel(&channel);
+                let state = &mut self.channels[index];
+                state.view = Some(view);
+                state.controller_editor.set_snapshot(controller);
             }
             RuntimeEvent::ControllerProject {
+                channel,
                 config,
                 applied_at_start,
             } => {
-                self.controller_editor
+                let index = self.ensure_channel(&channel);
+                self.channels[index]
+                    .controller_editor
                     .set_project_draft(config, applied_at_start);
             }
             RuntimeEvent::Status {
@@ -315,40 +405,87 @@ impl App {
                 self.recording = recording;
             }
             RuntimeEvent::Error(error) => self.record_error("Runtime", error),
-            RuntimeEvent::SendError(failure) => {
-                let error = format_send_failure(&failure, self.channel.as_ref());
-                self.send_editor
+            RuntimeEvent::ChannelError { channel, error } => {
+                self.record_channel_error("Runtime", &channel, error);
+            }
+            RuntimeEvent::SendError { channel, failure } => {
+                let index = self.ensure_channel(&channel);
+                let error = format_send_failure(&failure, self.channels[index].view.as_ref());
+                let state = &mut self.channels[index];
+                state
+                    .send_editor
                     .operation_error(failure.entry_id, error.clone());
-                self.last_send_error = Some(error.clone());
-                self.record_error("Send", error);
+                state.last_send_error = Some(error.clone());
+                self.record_channel_error("Send", &channel, error);
             }
-            RuntimeEvent::SendSucceeded(entry_id) => {
-                self.send_editor.sent_once(entry_id);
-                self.last_send_error = None;
+            RuntimeEvent::SendSucceeded { channel, entry_id } => {
+                let index = self.ensure_channel(&channel);
+                let state = &mut self.channels[index];
+                state.send_editor.sent_once(entry_id);
+                state.last_send_error = None;
             }
-            RuntimeEvent::SendTaskStatus(status) => {
+            RuntimeEvent::SendTaskStatus { channel, status } => {
+                let index = self.ensure_channel(&channel);
                 if let Some(error) = &status.error {
-                    self.last_send_error = Some(error.clone());
-                    self.record_error("Send", error.clone());
+                    self.channels[index].last_send_error = Some(error.clone());
+                    self.record_channel_error("Send", &channel, error.clone());
                 }
-                self.send_editor.apply_task_status(status);
+                self.channels[index].send_editor.apply_task_status(status);
             }
             RuntimeEvent::ControllerApplied {
                 channel,
+                view,
                 snapshot,
                 changes,
                 warnings,
             } => {
-                if let Some(channel) = channel {
-                    self.channel = Some(channel);
+                let index = self.ensure_channel(&channel);
+                let state = &mut self.channels[index];
+                if let Some(view) = view {
+                    state.view = Some(view);
                 }
-                self.controller_editor.applied(snapshot, changes, &warnings);
+                state
+                    .controller_editor
+                    .applied(snapshot, changes, &warnings);
             }
-            RuntimeEvent::ControllerError(error) => {
-                self.controller_editor.operation_error(error.clone());
-                self.record_error("Controller", error);
+            RuntimeEvent::ControllerError { channel, error } => {
+                let index = self.ensure_channel(&channel);
+                self.channels[index]
+                    .controller_editor
+                    .operation_error(error.clone());
+                self.record_channel_error("Controller", &channel, error);
             }
         }
+    }
+
+    fn ensure_channel(&mut self, name: &str) -> usize {
+        if let Some(index) = self
+            .channels
+            .iter()
+            .position(|channel| channel.name == name)
+        {
+            return index;
+        }
+        if self.channels.len() == 1
+            && self.channels[0].name == "default"
+            && self.channels[0].view.is_none()
+        {
+            self.channels[0].name = name.to_owned();
+            return 0;
+        }
+        self.channels.push(TuiChannelState::new(TuiChannelConfig {
+            name: name.to_owned(),
+            send_messages: Vec::new(),
+        }));
+        self.channels.len() - 1
+    }
+
+    fn active_channel_state(&self) -> &TuiChannelState {
+        &self.channels[self.active_channel.min(self.channels.len() - 1)]
+    }
+
+    fn record_channel_error(&mut self, source: &'static str, channel: &str, message: String) {
+        self.record_error(source, format!("[{channel}] {message}"));
     }
 
     fn record_error(&mut self, source: &'static str, message: String) {
@@ -373,20 +510,34 @@ impl App {
             Direction::Rx => self.rx += 1,
             Direction::Tx => {
                 self.tx += 1;
-                self.last_send_error = None;
+                for channel in &mut self.channels {
+                    if channel
+                        .view
+                        .as_ref()
+                        .is_some_and(|view| view.capabilities.interface == frame.interface)
+                    {
+                        channel.last_send_error = None;
+                    }
+                }
             }
         }
         if let Some(message) = &decoded {
-            self.update_signal_series(frame.timestamp_ns, frame.id, message);
-            if let Some((_, current)) = self
+            self.update_signal_series(&frame.interface, frame.timestamp_ns, frame.id, message);
+            if let Some(current) = self
                 .latest_decoded
                 .iter_mut()
-                .find(|(id, _)| *id == frame.id)
+                .find(|current| current.interface == frame.interface && current.id == frame.id)
             {
-                *current = message.clone();
+                current.message = message.clone();
             } else {
-                self.latest_decoded.push((frame.id, message.clone()));
-                self.latest_decoded.sort_by_key(|(id, _)| *id);
+                self.latest_decoded.push(LatestDecoded {
+                    interface: frame.interface.clone(),
+                    id: frame.id,
+                    message: message.clone(),
+                });
+                self.latest_decoded.sort_by(|left, right| {
+                    (&left.interface, left.id).cmp(&(&right.interface, right.id))
+                });
             }
             self.selected_signal_row = self
                 .selected_signal_row
@@ -398,7 +549,13 @@ impl App {
         self.trace.push_back(TraceEntry { frame, decoded });
     }
 
-    fn update_signal_series(&mut self, timestamp_ns: i64, id: CanId, message: &DecodedMessageView) {
+    fn update_signal_series(
+        &mut self,
+        interface: &str,
+        timestamp_ns: i64,
+        id: CanId,
+        message: &DecodedMessageView,
+    ) {
         for signal in &message.signals {
             if !signal.numeric_value.is_finite() {
                 continue;
@@ -407,12 +564,14 @@ impl App {
                 .signal_series
                 .iter()
                 .position(|series| {
-                    series.id == id
+                    series.interface == interface
+                        && series.id == id
                         && series.message == message.name
                         && series.signal == signal.name
                 })
                 .unwrap_or_else(|| {
                     self.signal_series.push(SignalSeries {
+                        interface: interface.to_owned(),
                         id,
                         message: message.name.clone(),
                         signal: signal.name.clone(),
@@ -438,7 +597,7 @@ impl App {
     fn signal_row_count(&self) -> usize {
         self.latest_decoded
             .iter()
-            .map(|(_, message)| message.signals.len())
+            .map(|current| current.message.signals.len())
             .sum()
     }
 
@@ -461,10 +620,15 @@ impl App {
         if let Some(editor) = self.editor {
             return self.handle_editor_key(editor, key.code);
         }
-        if self.tab == CONTROLLER_TAB && self.controller_editor.is_text_editing() {
+        if self.tab == CONTROLLER_TAB
+            && self
+                .active_channel_state()
+                .controller_editor
+                .is_text_editing()
+        {
             return self.handle_controller_key(key.code);
         }
-        if self.tab == SEND_TAB && self.send_editor.is_text_editing() {
+        if self.tab == SEND_TAB && self.active_channel_state().send_editor.is_text_editing() {
             return self.handle_send_key(key.code);
         }
         if key.code == KeyCode::Char('q') {
@@ -475,10 +639,10 @@ impl App {
             self.show_error_log = true;
             return None;
         }
-        if self.tab == CONTROLLER_TAB && self.controller_editor.has_modal() {
+        if self.tab == CONTROLLER_TAB && self.active_channel_state().controller_editor.has_modal() {
             return self.handle_controller_key(key.code);
         }
-        if self.tab == SEND_TAB && self.send_editor.has_modal() {
+        if self.tab == SEND_TAB && self.active_channel_state().send_editor.has_modal() {
             return self.handle_send_key(key.code);
         }
         match key.code {
@@ -488,6 +652,15 @@ impl App {
             }
             KeyCode::BackTab => {
                 self.tab = (self.tab + TABS.len() - 1) % TABS.len();
+                None
+            }
+            KeyCode::Char('[') => {
+                self.active_channel =
+                    (self.active_channel + self.channels.len() - 1) % self.channels.len();
+                None
+            }
+            KeyCode::Char(']') => {
+                self.active_channel = (self.active_channel + 1) % self.channels.len();
                 None
             }
             KeyCode::Char('?') => {
@@ -576,19 +749,31 @@ impl App {
     }
 
     fn handle_controller_key(&mut self, key: KeyCode) -> Option<UserCommand> {
-        let result = self.controller_editor.handle_key(key);
-        if let Some(error) = self.controller_editor.take_local_error() {
-            self.record_error("Controller", error);
+        let index = self.active_channel;
+        let channel = self.channels[index].name.clone();
+        let (result, error) = {
+            let editor = &mut self.channels[index].controller_editor;
+            let result = editor.handle_key(key);
+            (result, editor.take_local_error())
+        };
+        if let Some(error) = error {
+            self.record_channel_error("Controller", &channel, error);
         }
-        controller_command(result)
+        controller_command(channel, result)
     }
 
     fn handle_send_key(&mut self, key: KeyCode) -> Option<UserCommand> {
-        let result = self.send_editor.handle_key(key, self.channel.as_ref());
-        if let Some(error) = self.send_editor.take_local_error() {
-            self.record_error("Send", error);
+        let index = self.active_channel;
+        let channel = self.channels[index].name.clone();
+        let (result, error) = {
+            let state = &mut self.channels[index];
+            let result = state.send_editor.handle_key(key, state.view.as_ref());
+            (result, state.send_editor.take_local_error())
+        };
+        if let Some(error) = error {
+            self.record_channel_error("Send", &channel, error);
         }
-        send_command(result)
+        send_command(channel, result)
     }
 
     fn handle_editor_key(&mut self, editor: Editor, key: KeyCode) -> Option<UserCommand> {
@@ -619,10 +804,22 @@ impl App {
             ])
             .split(frame.area());
         let titles = TABS.iter().map(|title| Line::from(*title));
+        let active = self.active_channel_state();
+        let interface = active
+            .view
+            .as_ref()
+            .map_or("connecting", |view| view.capabilities.interface.as_str());
+        let title = format!(
+            " Bustra | Channel {} ({}/{}) interface={} ",
+            active.name,
+            self.active_channel + 1,
+            self.channels.len(),
+            interface
+        );
         frame.render_widget(
             Tabs::new(titles)
                 .select(self.tab)
-                .block(Block::default().borders(Borders::ALL).title(" Bustra "))
+                .block(Block::default().borders(Borders::ALL).title(title))
                 .highlight_style(
                     Style::default()
                         .fg(Color::Cyan)
@@ -637,7 +834,10 @@ impl App {
             SIGNALS_TAB => self.render_signals(frame, layout[1]),
             PLOTS_TAB => self.render_plots(frame, layout[1]),
             SEND_TAB => self.render_send(frame, layout[1]),
-            CONTROLLER_TAB => self.controller_editor.render(frame, layout[1]),
+            CONTROLLER_TAB => self
+                .active_channel_state()
+                .controller_editor
+                .render(frame, layout[1]),
             _ => self.render_trace(frame, layout[1]),
         }
         frame.render_widget(Paragraph::new(self.footer_line()), layout[2]);
@@ -831,11 +1031,12 @@ impl App {
         let items = self
             .latest_decoded
             .iter()
-            .flat_map(|(id, message)| {
-                message.signals.iter().map(move |signal| {
+            .flat_map(|current| {
+                current.message.signals.iter().map(move |signal| {
                     Row::new(vec![
-                        id.to_string(),
-                        message.name.clone(),
+                        current.interface.clone(),
+                        current.id.to_string(),
+                        current.message.name.clone(),
                         signal.name.clone(),
                         signal.value.clone(),
                         signal.unit.clone(),
@@ -847,14 +1048,22 @@ impl App {
         let table = Table::new(
             items,
             [
+                Constraint::Length(10),
                 Constraint::Length(9),
-                Constraint::Length(20),
-                Constraint::Length(24),
                 Constraint::Length(18),
+                Constraint::Length(20),
+                Constraint::Length(16),
                 Constraint::Min(8),
             ],
         )
-        .header(Row::new(["ID", "Message", "Signal", "Value", "Unit"]))
+        .header(Row::new([
+            "Interface",
+            "ID",
+            "Message",
+            "Signal",
+            "Value",
+            "Unit",
+        ]))
         .row_highlight_style(selected_row_style())
         .highlight_symbol("> ")
         .block(Block::default().borders(Borders::ALL).title(" Signals "));
@@ -881,8 +1090,9 @@ impl App {
             .split(area);
         let rows = self.signal_series.iter().map(|series| {
             Row::new(vec![
+                series.interface.clone(),
                 series.id.to_string(),
-                series.label(),
+                format!("{}.{}", series.message, series.signal),
                 series
                     .latest()
                     .map_or_else(|| "-".to_owned(), |value| format!("{value:.3}")),
@@ -892,13 +1102,14 @@ impl App {
         let table = Table::new(
             rows,
             [
+                Constraint::Length(10),
                 Constraint::Length(9),
-                Constraint::Min(14),
+                Constraint::Min(12),
                 Constraint::Length(10),
                 Constraint::Length(7),
             ],
         )
-        .header(Row::new(["ID", "Signal", "Latest", "Unit"]))
+        .header(Row::new(["Interface", "ID", "Signal", "Latest", "Unit"]))
         .row_highlight_style(selected_row_style())
         .highlight_symbol("> ")
         .block(Block::default().borders(Borders::ALL).title(" Signals "));
@@ -964,7 +1175,8 @@ impl App {
     }
 
     fn render_send(&self, frame: &mut Frame<'_>, area: Rect) {
-        self.send_editor.render(frame, area, self.channel.as_ref());
+        let state = self.active_channel_state();
+        state.send_editor.render(frame, area, state.view.as_ref());
     }
 
     fn render_help(&self, frame: &mut Frame<'_>) {
@@ -1008,27 +1220,29 @@ impl App {
     }
 }
 
-fn controller_command(result: ControllerKeyResult) -> Option<UserCommand> {
+fn controller_command(channel: String, result: ControllerKeyResult) -> Option<UserCommand> {
     match result {
         ControllerKeyResult::Ignored | ControllerKeyResult::Handled => None,
         ControllerKeyResult::Action(ControllerAction::Refresh) => {
-            Some(UserCommand::ControllerRefresh)
+            Some(UserCommand::ControllerRefresh { channel })
         }
         ControllerKeyResult::Action(ControllerAction::Apply(config)) => {
-            Some(UserCommand::ControllerApply(config))
+            Some(UserCommand::ControllerApply { channel, config })
         }
     }
 }
 
-fn send_command(result: SendKeyResult) -> Option<UserCommand> {
+fn send_command(channel: String, result: SendKeyResult) -> Option<UserCommand> {
     match result {
         SendKeyResult::Ignored | SendKeyResult::Handled => None,
-        SendKeyResult::Action(SendAction::Send(request)) => Some(UserCommand::Send(request)),
+        SendKeyResult::Action(SendAction::Send(request)) => {
+            Some(UserCommand::Send { channel, request })
+        }
         SendKeyResult::Action(SendAction::Start(request)) => {
-            Some(UserCommand::PeriodicStart(request))
+            Some(UserCommand::PeriodicStart { channel, request })
         }
         SendKeyResult::Action(SendAction::Stop(entry_id)) => {
-            Some(UserCommand::PeriodicStop(entry_id))
+            Some(UserCommand::PeriodicStop { channel, entry_id })
         }
     }
 }
@@ -1109,20 +1323,31 @@ pub async fn run_with_config(
 }
 
 pub async fn run_with_send_config(
-    mut events: mpsc::Receiver<RuntimeEvent>,
+    events: mpsc::Receiver<RuntimeEvent>,
     commands: mpsc::Sender<UserCommand>,
     plot_config: PlotConfig,
     send_messages: Vec<SendMessageConfig>,
 ) -> io::Result<()> {
-    let mut terminal = ratatui::try_init()?;
-    let result = run_loop(
-        &mut terminal,
-        &mut events,
-        &commands,
+    run_with_channels(
+        events,
+        commands,
         plot_config,
-        send_messages,
+        vec![TuiChannelConfig {
+            name: "default".to_owned(),
+            send_messages,
+        }],
     )
-    .await;
+    .await
+}
+
+pub async fn run_with_channels(
+    mut events: mpsc::Receiver<RuntimeEvent>,
+    commands: mpsc::Sender<UserCommand>,
+    plot_config: PlotConfig,
+    channels: Vec<TuiChannelConfig>,
+) -> io::Result<()> {
+    let mut terminal = ratatui::try_init()?;
+    let result = run_loop(&mut terminal, &mut events, &commands, plot_config, channels).await;
     ratatui::try_restore()?;
     result
 }
@@ -1132,9 +1357,9 @@ async fn run_loop(
     events: &mut mpsc::Receiver<RuntimeEvent>,
     commands: &mpsc::Sender<UserCommand>,
     plot_config: PlotConfig,
-    send_messages: Vec<SendMessageConfig>,
+    channels: Vec<TuiChannelConfig>,
 ) -> io::Result<()> {
-    let mut app = App::with_config(plot_config, send_messages);
+    let mut app = App::with_channels(plot_config, channels);
     let mut input = EventStream::new();
     let mut tick = tokio::time::interval(Duration::from_millis(50));
     let mut footer_tick = tokio::time::interval(Duration::from_millis(250));
@@ -1256,9 +1481,13 @@ mod tests {
     }
 
     fn test_frame_with_id(timestamp: i64, id: u16) -> CanFrame {
+        test_frame_on("vcan0", timestamp, id)
+    }
+
+    fn test_frame_on(interface: &str, timestamp: i64, id: u16) -> CanFrame {
         CanFrame::data(
             timestamp,
-            "vcan0",
+            interface,
             Direction::Rx,
             CanId::Standard(id),
             vec![1, 2],
@@ -1313,9 +1542,18 @@ mod tests {
     }
 
     fn test_channel(can_fd_capable: bool, fd_socket: bool, fd_mode_enabled: bool) -> ChannelView {
+        test_channel_on("vcan0", can_fd_capable, fd_socket, fd_mode_enabled)
+    }
+
+    fn test_channel_on(
+        interface: &str,
+        can_fd_capable: bool,
+        fd_socket: bool,
+        fd_mode_enabled: bool,
+    ) -> ChannelView {
         ChannelView {
             capabilities: ChannelCapabilities {
-                interface: "vcan0".to_owned(),
+                interface: interface.to_owned(),
                 driver: None,
                 is_virtual: true,
                 link_up: true,
@@ -1325,6 +1563,23 @@ mod tests {
                 fd_mode_enabled,
             },
             local_echo: true,
+        }
+    }
+
+    fn app_with_channel(tab: usize, view: ChannelView) -> App {
+        let mut app = App {
+            tab,
+            ..App::default()
+        };
+        app.channels[0].view = Some(view);
+        app
+    }
+
+    fn channel_status(view: ChannelView, controller: ControllerSnapshot) -> RuntimeEvent {
+        RuntimeEvent::ChannelStatus {
+            channel: "default".to_owned(),
+            view,
+            controller,
         }
     }
 
@@ -1382,6 +1637,7 @@ mod tests {
         assert!(help_text(SIGNALS_TAB).contains("Select row"));
         assert!(help_text(CONTROLLER_TAB).contains("Preview/apply"));
         assert!(help_text(TRACE_TAB).contains("View error log"));
+        assert!(help_text(TRACE_TAB).contains("Previous/next channel"));
         assert_eq!(TABS.len(), 6);
         assert!(!TABS.contains(&"Status"));
     }
@@ -1441,7 +1697,10 @@ mod tests {
     #[test]
     fn error_log_collects_sources_and_toggles_globally() {
         let mut app = App::default();
-        app.apply_runtime_event(RuntimeEvent::DecodeError("short DBC frame".to_owned()));
+        app.apply_runtime_event(RuntimeEvent::DecodeError {
+            channel: "default".to_owned(),
+            error: "short DBC frame".to_owned(),
+        });
         app.apply_runtime_event(RuntimeEvent::Error("receive failed".to_owned()));
         app.apply_runtime_event(RuntimeEvent::Status {
             dropped_events: 3,
@@ -1503,11 +1762,7 @@ mod tests {
 
     #[test]
     fn local_send_and_controller_errors_are_retained_in_error_log() {
-        let mut send = App {
-            tab: SEND_TAB,
-            channel: Some(test_channel(false, false, false)),
-            ..App::default()
-        };
+        let mut send = app_with_channel(SEND_TAB, test_channel(false, false, false));
         select_send_fd(&mut send);
         assert_eq!(send.error_log.len(), 1);
         assert_eq!(send.error_log[0].source, "Send");
@@ -1670,31 +1925,34 @@ mod tests {
             tab: CONTROLLER_TAB,
             ..App::default()
         };
-        app.apply_runtime_event(RuntimeEvent::ChannelStatus {
-            channel: test_channel(true, true, true),
-            controller: test_controller(),
-        });
+        app.apply_runtime_event(channel_status(
+            test_channel(true, true, true),
+            test_controller(),
+        ));
 
         assert_eq!(app.handle_key(key(KeyCode::Char(' '))), None);
         assert!(app.paused_trace.is_none());
         assert_eq!(app.handle_key(key(KeyCode::Char('a'))), None);
         assert_eq!(
             app.handle_key(key(KeyCode::Char('y'))),
-            Some(UserCommand::ControllerApply(ControllerConfig {
-                up: Some(false),
-                ..ControllerConfig::default()
-            }))
+            Some(UserCommand::ControllerApply {
+                channel: "default".to_owned(),
+                config: ControllerConfig {
+                    up: Some(false),
+                    ..ControllerConfig::default()
+                },
+            })
         );
     }
 
     #[test]
     fn channel_event_exposes_actual_send_target() {
         let mut app = App::default();
-        app.apply_runtime_event(RuntimeEvent::ChannelStatus {
-            channel: test_channel(true, false, true),
-            controller: test_controller(),
-        });
-        let channel = app.channel.as_ref().unwrap();
+        app.apply_runtime_event(channel_status(
+            test_channel(true, false, true),
+            test_controller(),
+        ));
+        let channel = app.channels[0].view.as_ref().unwrap();
         assert_eq!(channel.capabilities.interface, "vcan0");
         assert!(!channel.capabilities.fd_socket);
         assert!(channel.local_echo);
@@ -1709,10 +1967,7 @@ mod tests {
         let mut channel = test_channel(false, false, false);
         channel.capabilities.controller_state = controller.state;
 
-        app.apply_runtime_event(RuntimeEvent::ChannelStatus {
-            channel,
-            controller,
-        });
+        app.apply_runtime_event(channel_status(channel, controller));
 
         app.tab = SEND_TAB;
         assert!(rendered(&app).0.contains("controller=error-passive"));
@@ -1723,12 +1978,119 @@ mod tests {
     }
 
     #[test]
+    fn switches_active_channel_and_routes_commands_to_it() {
+        let mut app = App::with_channels(
+            PlotConfig::default(),
+            vec![
+                TuiChannelConfig {
+                    name: "powertrain".to_owned(),
+                    send_messages: Vec::new(),
+                },
+                TuiChannelConfig {
+                    name: "chassis".to_owned(),
+                    send_messages: Vec::new(),
+                },
+            ],
+        );
+        app.channels[0].view = Some(test_channel_on("can0", true, true, true));
+        app.channels[1].view = Some(test_channel_on("can1", true, true, true));
+        app.tab = SEND_TAB;
+
+        let first = rendered(&app).0;
+        assert!(first.contains("Channel powertrain (1/2) interface=can0"));
+        assert!(matches!(
+            app.handle_key(key(KeyCode::Char('s'))),
+            Some(UserCommand::Send { channel, .. }) if channel == "powertrain"
+        ));
+
+        app.handle_key(key(KeyCode::Char(']')));
+        let second = rendered(&app).0;
+        assert!(second.contains("Channel chassis (2/2) interface=can1"));
+        assert!(matches!(
+            app.handle_key(key(KeyCode::Char('s'))),
+            Some(UserCommand::Send { channel, .. }) if channel == "chassis"
+        ));
+
+        app.handle_key(key(KeyCode::Char('[')));
+        assert_eq!(app.active_channel, 0);
+    }
+
+    #[test]
+    fn keeps_send_and_controller_state_isolated_per_channel() {
+        let mut app = App::with_channels(
+            PlotConfig::default(),
+            vec![
+                TuiChannelConfig {
+                    name: "classic".to_owned(),
+                    send_messages: Vec::new(),
+                },
+                TuiChannelConfig {
+                    name: "fd".to_owned(),
+                    send_messages: Vec::new(),
+                },
+            ],
+        );
+        let mut classic_controller = test_controller();
+        classic_controller.interface = "can0".to_owned();
+        let mut fd_controller = test_controller();
+        fd_controller.interface = "can1".to_owned();
+        app.apply_runtime_event(RuntimeEvent::ChannelStatus {
+            channel: "classic".to_owned(),
+            view: test_channel_on("can0", false, false, false),
+            controller: classic_controller,
+        });
+        app.apply_runtime_event(RuntimeEvent::ChannelStatus {
+            channel: "fd".to_owned(),
+            view: test_channel_on("can1", true, true, true),
+            controller: fd_controller,
+        });
+
+        app.tab = SEND_TAB;
+        select_send_fd(&mut app);
+        assert_eq!(app.error_log.len(), 1);
+        assert!(app.error_log[0].message.starts_with("[classic]"));
+        app.handle_key(key(KeyCode::Enter));
+        app.handle_key(key(KeyCode::Char(']')));
+        select_send_fd(&mut app);
+        assert!(rendered(&app).0.contains("FD+BRS") || rendered(&app).0.contains("can_fd"));
+        assert_eq!(app.error_log.len(), 1);
+
+        app.tab = CONTROLLER_TAB;
+        assert!(rendered(&app).0.contains("can1"));
+        app.handle_key(key(KeyCode::Char('[')));
+        assert!(rendered(&app).0.contains("can0"));
+    }
+
+    #[test]
+    fn separates_identical_decoded_ids_and_signals_by_interface() {
+        let mut app = App::default();
+        app.push_frame(
+            test_frame_on("can0", 1, 0x123),
+            Some(test_message("Engine", &[("Speed", 10.0)])),
+        );
+        app.push_frame(
+            test_frame_on("can1", 2, 0x123),
+            Some(test_message("Engine", &[("Speed", 20.0)])),
+        );
+
+        assert_eq!(app.latest_decoded.len(), 2);
+        assert_eq!(app.signal_series.len(), 2);
+        assert_eq!(app.statistics.snapshot().len(), 2);
+
+        app.tab = SIGNALS_TAB;
+        let signals = rendered(&app).0;
+        assert!(signals.contains("can0"));
+        assert!(signals.contains("can1"));
+
+        app.tab = PLOTS_TAB;
+        let plots = rendered(&app).0;
+        assert!(plots.contains("can0"));
+        assert!(plots.contains("can1"));
+    }
+
+    #[test]
     fn edits_and_emits_a_send_request() {
-        let mut app = App {
-            tab: 4,
-            channel: Some(test_channel(true, true, true)),
-            ..App::default()
-        };
+        let mut app = app_with_channel(SEND_TAB, test_channel(true, true, true));
         app.handle_key(key(KeyCode::Right));
         app.handle_key(key(KeyCode::Down));
         app.handle_key(key(KeyCode::Enter));
@@ -1742,21 +2104,24 @@ mod tests {
         let command = app.handle_key(key(KeyCode::Char('s')));
         assert_eq!(
             command,
-            Some(UserCommand::Send(SendRequest {
-                entry_id: 1,
-                id: "0x124".to_owned(),
-                data: String::new(),
-                is_fd: true,
-                bit_rate_switch: false,
-            }))
+            Some(UserCommand::Send {
+                channel: "default".to_owned(),
+                request: SendRequest {
+                    entry_id: 1,
+                    id: "0x124".to_owned(),
+                    data: String::new(),
+                    is_fd: true,
+                    bit_rate_switch: false,
+                },
+            })
         );
     }
 
     #[test]
     fn rejects_fd_on_a_classical_only_controller() {
-        let mut app = App {
-            tab: 4,
-            channel: Some(ChannelView {
+        let mut app = app_with_channel(
+            SEND_TAB,
+            ChannelView {
                 capabilities: ChannelCapabilities {
                     interface: "can0".to_owned(),
                     driver: Some("peak_usb".to_owned()),
@@ -1768,9 +2133,8 @@ mod tests {
                     fd_mode_enabled: false,
                 },
                 local_echo: true,
-            }),
-            ..App::default()
-        };
+            },
+        );
 
         select_send_fd(&mut app);
 
@@ -1781,11 +2145,7 @@ mod tests {
 
     #[test]
     fn rejects_fd_when_the_socket_is_classical() {
-        let mut app = App {
-            tab: 4,
-            channel: Some(test_channel(true, false, true)),
-            ..App::default()
-        };
+        let mut app = app_with_channel(SEND_TAB, test_channel(true, false, true));
 
         select_send_fd(&mut app);
 
@@ -1796,11 +2156,7 @@ mod tests {
 
     #[test]
     fn rejects_fd_when_controller_fd_mode_is_disabled() {
-        let mut app = App {
-            tab: 4,
-            channel: Some(test_channel(true, true, false)),
-            ..App::default()
-        };
+        let mut app = app_with_channel(SEND_TAB, test_channel(true, true, false));
 
         select_send_fd(&mut app);
 
@@ -1809,11 +2165,7 @@ mod tests {
 
     #[test]
     fn toggles_fd_when_controller_and_socket_are_ready() {
-        let mut app = App {
-            tab: 4,
-            channel: Some(test_channel(true, true, true)),
-            ..App::default()
-        };
+        let mut app = app_with_channel(SEND_TAB, test_channel(true, true, true));
 
         select_send_fd(&mut app);
         let text = rendered(&app).0;
@@ -1834,18 +2186,18 @@ mod tests {
         let mut channel = test_channel(true, true, true);
         channel.capabilities.interface = "can0".to_owned();
         channel.capabilities.link_up = false;
-        let mut app = App {
-            channel: Some(channel),
-            ..App::default()
-        };
+        let mut app = app_with_channel(TRACE_TAB, channel);
 
-        app.apply_runtime_event(RuntimeEvent::SendError(SendFailureView {
-            entry_id: Some(1),
-            error: Some("Network is down (os error 100)".to_owned()),
-            constraints: vec![ChannelConstraint::LinkDown],
-        }));
+        app.apply_runtime_event(RuntimeEvent::SendError {
+            channel: "default".to_owned(),
+            failure: SendFailureView {
+                entry_id: Some(1),
+                error: Some("Network is down (os error 100)".to_owned()),
+                constraints: vec![ChannelConstraint::LinkDown],
+            },
+        });
 
-        let error = app.last_send_error.as_deref().unwrap();
+        let error = app.channels[0].last_send_error.as_deref().unwrap();
         assert!(error.contains("Network is down (os error 100)"));
         assert!(error.contains("interface `can0` is DOWN"));
     }

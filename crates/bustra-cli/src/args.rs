@@ -440,16 +440,16 @@ pub struct ReplayArgs {
 
 #[derive(Debug, Args)]
 pub struct TuiArgs {
-    /// YAML project providing channel, controller, DBC, recording, plot and send defaults.
+    /// YAML project providing channels, controllers, DBC, recording, plot and send defaults.
     #[arg(short, long)]
     pub project: Option<PathBuf>,
-    /// Apply the first project channel's controller settings before opening CAN sockets.
+    /// Apply every selected project channel's controller settings before opening CAN sockets.
     #[arg(long, requires = "project")]
     pub apply: bool,
-    /// SocketCAN interface; overrides the first project channel.
+    /// Use one SocketCAN interface; overrides and selects only the first project channel.
     #[arg(short, long)]
     pub interface: Option<String>,
-    /// Open the interface in CAN FD mode.
+    /// Force every selected interface to open in CAN FD mode.
     #[arg(long)]
     pub fd: bool,
     /// DBC file; overrides the first project DBC.

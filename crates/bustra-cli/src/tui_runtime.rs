@@ -18,9 +18,9 @@ use bustra_socketcan::{
 use bustra_tui::{
     ChannelView, DecodedMessageView, DecodedSignalView, PeriodicSendRequest, PlotConfig,
     RuntimeEvent, SendFailureView, SendMessageConfig, SendMode, SendRequest, SendTaskState,
-    SendTaskStatusView, UserCommand,
+    SendTaskStatusView, TuiChannelConfig, UserCommand,
 };
-use tokio::sync::mpsc;
+use tokio::{sync::mpsc, task::JoinHandle};
 
 use crate::{args::TuiArgs, display};
 
@@ -28,15 +28,28 @@ const SOCKET_RECONNECT_DELAY: Duration = Duration::from_secs(1);
 const LINUX_ENOBUFS: i32 = 105;
 
 struct ResolvedOptions {
-    interface: String,
-    fd: bool,
+    channels: Vec<ResolvedChannel>,
     dbc: Option<PathBuf>,
     output: Option<PathBuf>,
-    socket: SocketConfig,
     plot: PlotConfig,
-    send_messages: Vec<SendMessageConfig>,
-    project_controller: Option<ControllerConfig>,
     apply_controller: bool,
+}
+
+#[derive(Clone)]
+struct ResolvedChannel {
+    name: String,
+    interface: String,
+    fd: bool,
+    socket: SocketConfig,
+    controller: Option<ControllerConfig>,
+    send_messages: Vec<SendMessageConfig>,
+}
+
+struct RuntimeChannel {
+    options: ResolvedChannel,
+    sender: Option<SocketCanBus>,
+    receiver_task: JoinHandle<()>,
+    generation: u64,
 }
 
 struct ActiveSchedule {
@@ -45,36 +58,58 @@ struct ActiveSchedule {
 }
 
 struct RefreshedController {
-    channel: ChannelView,
+    view: ChannelView,
     snapshot: ControllerSnapshot,
+}
+
+enum ReceiverEvent {
+    Frame {
+        channel: String,
+        generation: u64,
+        frame: CanFrame,
+    },
+    Failed {
+        channel: String,
+        generation: u64,
+        error: String,
+    },
+    Reconnected {
+        channel: String,
+        generation: u64,
+    },
 }
 
 pub async fn run(args: TuiArgs) -> Result<()> {
     let options = resolve_options(args)?;
     let database = options.dbc.as_ref().map(Database::load).transpose()?;
     let applied_at_start = options.apply_controller;
-    let controller = if applied_at_start {
-        let interface = options.interface.clone();
-        let config = options
-            .project_controller
-            .clone()
-            .context("--apply requires controller settings in the first project channel")?;
-        tokio::task::spawn_blocking(move || apply_controller_from_tui(&interface, &config))
-            .await
-            .context("project controller apply task failed before TUI startup")??
-            .snapshot
-    } else {
-        controller_snapshot(&options.interface).with_context(|| {
-            format!(
-                "failed to inspect CAN controller `{}` before TUI startup",
-                options.interface
-            )
-        })?
-    };
-    let channel = channel_view(&controller, options.fd, options.socket.local_echo);
-    let (initial_receiver, initial_sender) = open_runtime_sockets(&options)?;
-    let mut receiver = Some(initial_receiver);
-    let mut sender = Some(initial_sender);
+    let mut initial_channels = Vec::with_capacity(options.channels.len());
+    for channel in &options.channels {
+        let controller = if applied_at_start {
+            if let Some(config) = channel.controller.clone() {
+                let interface = channel.interface.clone();
+                tokio::task::spawn_blocking(move || {
+                    apply_controller_from_tui(&interface, &config)
+                })
+                .await
+                .with_context(|| {
+                    format!(
+                        "project controller apply task failed before TUI startup for channel `{}`",
+                        channel.name
+                    )
+                })??
+                .snapshot
+            } else {
+                inspect_controller(channel)?
+            }
+        } else {
+            inspect_controller(channel)?
+        };
+        let view = channel_view(&controller, channel.fd, channel.socket.local_echo);
+        let (receiver, sender) = open_runtime_sockets(channel)?;
+        initial_channels.push((channel.clone(), controller, view, receiver, sender));
+    }
+
     let mut recorder = options
         .output
         .as_ref()
@@ -84,7 +119,11 @@ pub async fn run(args: TuiArgs) -> Result<()> {
                 SessionHeader::new(
                     now_ns(),
                     env!("CARGO_PKG_VERSION"),
-                    vec![options.interface.clone()],
+                    options
+                        .channels
+                        .iter()
+                        .map(|channel| channel.interface.clone())
+                        .collect(),
                     options
                         .dbc
                         .iter()
@@ -97,21 +136,35 @@ pub async fn run(args: TuiArgs) -> Result<()> {
 
     let (event_sender, event_receiver) = mpsc::channel(2_048);
     let (command_sender, mut command_receiver) = mpsc::channel(32);
-    event_sender
-        .send(RuntimeEvent::ChannelStatus {
-            channel,
-            controller,
-        })
-        .await
-        .context("TUI event channel closed during controller setup")?;
-    if let Some(config) = options.project_controller.clone() {
+    for (channel, controller, view, _, _) in &initial_channels {
         event_sender
-            .send(RuntimeEvent::ControllerProject {
-                config,
-                applied_at_start,
+            .send(RuntimeEvent::ChannelStatus {
+                channel: channel.name.clone(),
+                view: view.clone(),
+                controller: controller.clone(),
             })
             .await
-            .context("TUI event channel closed during project setup")?;
+            .with_context(|| {
+                format!(
+                    "TUI event channel closed during `{}` controller setup",
+                    channel.name
+                )
+            })?;
+        if let Some(config) = channel.controller.clone() {
+            event_sender
+                .send(RuntimeEvent::ControllerProject {
+                    channel: channel.name.clone(),
+                    config,
+                    applied_at_start,
+                })
+                .await
+                .with_context(|| {
+                    format!(
+                        "TUI event channel closed during `{}` project setup",
+                        channel.name
+                    )
+                })?;
+        }
     }
     event_sender
         .send(RuntimeEvent::Status {
@@ -121,17 +174,35 @@ pub async fn run(args: TuiArgs) -> Result<()> {
         .await
         .context("TUI event channel closed during startup")?;
 
-    let ui = bustra_tui::run_with_send_config(
-        event_receiver,
-        command_sender,
-        options.plot,
-        options.send_messages.clone(),
-    );
+    let ui_channels = options
+        .channels
+        .iter()
+        .map(|channel| TuiChannelConfig {
+            name: channel.name.clone(),
+            send_messages: channel.send_messages.clone(),
+        })
+        .collect();
+    let ui =
+        bustra_tui::run_with_channels(event_receiver, command_sender, options.plot, ui_channels);
     tokio::pin!(ui);
+    let (receiver_sender, mut receiver_events) = mpsc::channel(2_048);
+    let mut runtime_channels = initial_channels
+        .into_iter()
+        .map(|(options, _, _, receiver, sender)| RuntimeChannel {
+            receiver_task: spawn_receiver(
+                options.clone(),
+                0,
+                Some(receiver),
+                receiver_sender.clone(),
+            ),
+            options,
+            sender: Some(sender),
+            generation: 0,
+        })
+        .collect::<Vec<_>>();
     let mut dropped_events = 0_u64;
     let mut ui_finished = None;
-    let mut active_schedules = HashMap::<u64, ActiveSchedule>::new();
-    let mut reconnect_at = None;
+    let mut active_schedules = HashMap::<(String, u64), ActiveSchedule>::new();
 
     loop {
         let next_deadline = active_schedules
@@ -145,10 +216,12 @@ pub async fn run(args: TuiArgs) -> Result<()> {
             }
             command = command_receiver.recv() => {
                 match command {
-                    Some(UserCommand::Send(request)) => {
+                    Some(UserCommand::Send { channel, request }) => {
+                        let runtime = runtime_channel(&runtime_channels, &channel)
+                            .with_context(|| format!("unknown TUI channel `{channel}`"))?;
                         transmit(
-                            &options,
-                            sender.as_ref(),
+                            &runtime.options,
+                            runtime.sender.as_ref(),
                             &request,
                             database.as_ref(),
                             &mut recorder,
@@ -158,63 +231,80 @@ pub async fn run(args: TuiArgs) -> Result<()> {
                         )
                         .await?;
                     }
-                    Some(UserCommand::PeriodicStart(request)) => {
+                    Some(UserCommand::PeriodicStart { channel, request }) => {
+                        let runtime = runtime_channel(&runtime_channels, &channel)
+                            .with_context(|| format!("unknown TUI channel `{channel}`"))?;
                         start_periodic(
-                            &options,
+                            &runtime.options,
                             request,
                             &mut active_schedules,
                             &event_sender,
                         )
                         .await;
                     }
-                    Some(UserCommand::PeriodicStop(entry_id)) => {
-                        if let Some(active) = active_schedules.remove(&entry_id) {
+                    Some(UserCommand::PeriodicStop { channel, entry_id }) => {
+                        if let Some(active) = active_schedules.remove(&(channel.clone(), entry_id)) {
                             let _ = event_sender
-                                .send(RuntimeEvent::SendTaskStatus(SendTaskStatusView {
-                                    entry_id,
-                                    state: SendTaskState::Stopped,
-                                    sent: active.schedule.sent(),
-                                    missed_deadlines: active.schedule.missed_deadlines(),
-                                    error: None,
-                                }))
+                                .send(RuntimeEvent::SendTaskStatus {
+                                    channel,
+                                    status: SendTaskStatusView {
+                                        entry_id,
+                                        state: SendTaskState::Stopped,
+                                        sent: active.schedule.sent(),
+                                        missed_deadlines: active.schedule.missed_deadlines(),
+                                        error: None,
+                                    },
+                                })
                                 .await;
                         }
                     }
-                    Some(UserCommand::ControllerRefresh) => {
-                        publish_controller_refresh(&event_sender, &options).await;
+                    Some(UserCommand::ControllerRefresh { channel }) => {
+                        let runtime = runtime_channel(&runtime_channels, &channel)
+                            .with_context(|| format!("unknown TUI channel `{channel}`"))?;
+                        publish_controller_refresh(&event_sender, &runtime.options).await;
                     }
-                    Some(UserCommand::ControllerApply(config)) => {
-                        receiver = None;
-                        sender = None;
-                        reconnect_at = None;
-                        let interface = options.interface.clone();
+                    Some(UserCommand::ControllerApply { channel, config }) => {
+                        let index = runtime_channel_index(&runtime_channels, &channel)
+                            .with_context(|| format!("unknown TUI channel `{channel}`"))?;
+                        runtime_channels[index].receiver_task.abort();
+                        runtime_channels[index].sender = None;
+                        let channel_options = runtime_channels[index].options.clone();
+                        let interface = channel_options.interface.clone();
                         let result = tokio::task::spawn_blocking(move || {
                             apply_controller_from_tui(&interface, &config)
                         })
                         .await;
-                        let reopen_error = match open_runtime_sockets(&options) {
+                        let (receiver, reopen_error) = match open_runtime_sockets(&channel_options) {
                             Ok((new_receiver, new_sender)) => {
-                                receiver = Some(new_receiver);
-                                sender = Some(new_sender);
-                                None
+                                runtime_channels[index].sender = Some(new_sender);
+                                (Some(new_receiver), None)
                             }
                             Err(error) => {
-                                reconnect_at = Some(Instant::now() + SOCKET_RECONNECT_DELAY);
-                                Some(format!("{error:#}"))
+                                (None, Some(format!("{error:#}")))
                             }
                         };
+                        runtime_channels[index].generation =
+                            runtime_channels[index].generation.saturating_add(1);
+                        let generation = runtime_channels[index].generation;
+                        runtime_channels[index].receiver_task = spawn_receiver(
+                            channel_options.clone(),
+                            generation,
+                            receiver,
+                            receiver_sender.clone(),
+                        );
                         match result {
                             Ok(Ok(applied)) => {
-                                let channel = reopen_error.is_none().then(|| {
+                                let view = reopen_error.is_none().then(|| {
                                     channel_view(
-                                            &applied.snapshot,
-                                            options.fd,
-                                            options.socket.local_echo,
-                                        )
+                                        &applied.snapshot,
+                                        channel_options.fd,
+                                        channel_options.socket.local_echo,
+                                    )
                                 });
                                 let _ = event_sender
                                     .send(RuntimeEvent::ControllerApplied {
-                                        channel,
+                                        channel: channel.clone(),
+                                        view,
                                         snapshot: applied.snapshot,
                                         changes: applied.changes,
                                         warnings: applied.warnings,
@@ -222,32 +312,37 @@ pub async fn run(args: TuiArgs) -> Result<()> {
                                     .await;
                                 if let Some(error) = reopen_error {
                                     let _ = event_sender
-                                        .send(RuntimeEvent::ControllerError(format!(
-                                            "controller settings were applied, but CAN socket recovery failed: {error}; retrying in 1 second"
-                                        )))
+                                        .send(RuntimeEvent::ControllerError {
+                                            channel: channel.clone(),
+                                            error: format!(
+                                                "controller settings were applied, but CAN socket recovery failed: {error}; retrying in 1 second"
+                                            ),
+                                        })
                                         .await;
                                 }
                             }
                             Ok(Err(error)) => {
-                                publish_controller_refresh(&event_sender, &options).await;
+                                publish_controller_refresh(&event_sender, &channel_options).await;
                                 let recovery = reopen_error.as_deref().map_or_else(String::new, |reopen| {
                                     format!("; CAN socket recovery also failed: {reopen}; retrying in 1 second")
                                 });
                                 let _ = event_sender
-                                    .send(RuntimeEvent::ControllerError(format!(
-                                        "controller apply failed: {error:#}{recovery}"
-                                    )))
+                                    .send(RuntimeEvent::ControllerError {
+                                        channel: channel.clone(),
+                                        error: format!("controller apply failed: {error:#}{recovery}"),
+                                    })
                                     .await;
                             }
                             Err(error) => {
-                                publish_controller_refresh(&event_sender, &options).await;
+                                publish_controller_refresh(&event_sender, &channel_options).await;
                                 let recovery = reopen_error.as_deref().map_or_else(String::new, |reopen| {
                                     format!("; CAN socket recovery also failed: {reopen}; retrying in 1 second")
                                 });
                                 let _ = event_sender
-                                    .send(RuntimeEvent::ControllerError(format!(
-                                        "controller apply task failed: {error}{recovery}"
-                                    )))
+                                    .send(RuntimeEvent::ControllerError {
+                                        channel: channel.clone(),
+                                        error: format!("controller apply task failed: {error}{recovery}"),
+                                    })
                                     .await;
                             }
                         }
@@ -262,19 +357,22 @@ pub async fn run(args: TuiArgs) -> Result<()> {
                     .filter(|(_, active)| {
                         active.schedule.next_deadline().is_some_and(|deadline| deadline <= now)
                     })
-                    .map(|(entry_id, _)| *entry_id)
+                    .map(|(key, _)| key.clone())
                     .collect::<Vec<_>>();
-                due.sort_unstable();
-                for entry_id in due {
+                due.sort();
+                for key in due {
                     let Some(request) = active_schedules
-                        .get(&entry_id)
+                        .get(&key)
                         .map(|active| active.request.frame.clone())
                     else {
                         continue;
                     };
+                    let (channel, entry_id) = &key;
+                    let runtime = runtime_channel(&runtime_channels, channel)
+                        .with_context(|| format!("unknown TUI channel `{channel}`"))?;
                     let sent = transmit(
-                        &options,
-                        sender.as_ref(),
+                        &runtime.options,
+                        runtime.sender.as_ref(),
                         &request,
                         database.as_ref(),
                         &mut recorder,
@@ -284,26 +382,29 @@ pub async fn run(args: TuiArgs) -> Result<()> {
                     )
                     .await?;
                     if !sent {
-                        if let Some(active) = active_schedules.remove(&entry_id) {
+                        if let Some(active) = active_schedules.remove(&key) {
                             let _ = event_sender
-                                .send(RuntimeEvent::SendTaskStatus(SendTaskStatusView {
-                                    entry_id,
-                                    state: SendTaskState::Failed,
-                                    sent: active.schedule.sent(),
-                                    missed_deadlines: active.schedule.missed_deadlines(),
-                                    error: None,
-                                }))
+                                .send(RuntimeEvent::SendTaskStatus {
+                                    channel: channel.clone(),
+                                    status: SendTaskStatusView {
+                                        entry_id: *entry_id,
+                                        state: SendTaskState::Failed,
+                                        sent: active.schedule.sent(),
+                                        missed_deadlines: active.schedule.missed_deadlines(),
+                                        error: None,
+                                    },
+                                })
                                 .await;
                         }
                         continue;
                     }
-                    let Some(active) = active_schedules.get_mut(&entry_id) else {
+                    let Some(active) = active_schedules.get_mut(&key) else {
                         continue;
                     };
                     active.schedule.mark_sent(Instant::now());
                     let completed = active.schedule.next_deadline().is_none();
                     let status = SendTaskStatusView {
-                        entry_id,
+                        entry_id: *entry_id,
                         state: if completed {
                             SendTaskState::Completed
                         } else {
@@ -314,38 +415,32 @@ pub async fn run(args: TuiArgs) -> Result<()> {
                         error: None,
                     };
                     let _ = event_sender
-                        .send(RuntimeEvent::SendTaskStatus(status))
+                        .send(RuntimeEvent::SendTaskStatus {
+                            channel: channel.clone(),
+                            status,
+                        })
                         .await;
                     if completed {
-                        active_schedules.remove(&entry_id);
+                        active_schedules.remove(&key);
                     }
                 }
             }
-            () = wait_for_deadline(reconnect_at) => {
-                match open_runtime_sockets(&options) {
-                    Ok((new_receiver, new_sender)) => {
-                        receiver = Some(new_receiver);
-                        sender = Some(new_sender);
-                        reconnect_at = None;
-                        publish_controller_refresh(&event_sender, &options).await;
-                    }
-                    Err(error) => {
-                        reconnect_at = Some(Instant::now() + SOCKET_RECONNECT_DELAY);
-                        let _ = event_sender
-                            .send(RuntimeEvent::Error(format!(
-                                "CAN socket reconnect failed: {error:#}; retrying in 1 second"
-                            )))
-                            .await;
-                    }
-                }
-            }
-            result = receive_next(receiver.as_mut()) => {
-                match result {
-                    Ok(frame) => {
+            event = receiver_events.recv() => {
+                match event {
+                    Some(ReceiverEvent::Frame { channel, generation, frame }) => {
+                        if !receiver_event_is_current(&runtime_channels, &channel, generation) {
+                            continue;
+                        }
                         if let Some(recorder) = &mut recorder {
                             recorder.write_frame(&frame)?;
                         }
-                        let decoded = decode_view(database.as_ref(), &frame, &event_sender).await;
+                        let decoded = decode_view(
+                            database.as_ref(),
+                            &channel,
+                            &frame,
+                            &event_sender,
+                        )
+                        .await;
                         publish(&event_sender, &mut dropped_events, RuntimeEvent::Frame { frame, decoded });
                         if dropped_events > 0 {
                             let dropped = dropped_events;
@@ -355,21 +450,55 @@ pub async fn run(args: TuiArgs) -> Result<()> {
                             });
                         }
                     }
-                    Err(error) => {
-                        receiver = None;
-                        sender = None;
-                        reconnect_at = Some(Instant::now() + SOCKET_RECONNECT_DELAY);
+                    Some(ReceiverEvent::Failed { channel, generation, error }) => {
+                        if !receiver_event_is_current(&runtime_channels, &channel, generation) {
+                            continue;
+                        }
+                        if let Some(runtime) = runtime_channel_mut(&mut runtime_channels, &channel) {
+                            runtime.sender = None;
+                        }
                         let _ = event_sender
-                            .send(RuntimeEvent::Error(format!(
-                                "CAN receive failed: {error:#}; reconnecting in 1 second"
-                            )))
+                            .send(RuntimeEvent::ChannelError {
+                                channel,
+                                error: format!(
+                                    "CAN receive failed: {error}; reconnecting in 1 second"
+                                ),
+                            })
                             .await;
                     }
+                    Some(ReceiverEvent::Reconnected { channel, generation }) => {
+                        if !receiver_event_is_current(&runtime_channels, &channel, generation) {
+                            continue;
+                        }
+                        let Some(runtime) = runtime_channel_mut(&mut runtime_channels, &channel) else {
+                            continue;
+                        };
+                        match open_sender(&runtime.options) {
+                            Ok(sender) => {
+                                runtime.sender = Some(sender);
+                                publish_controller_refresh(&event_sender, &runtime.options).await;
+                            }
+                            Err(error) => {
+                                let _ = event_sender
+                                    .send(RuntimeEvent::ChannelError {
+                                        channel,
+                                        error: format!(
+                                            "CAN send socket recovery failed: {error:#}"
+                                        ),
+                                    })
+                                    .await;
+                            }
+                        }
+                    }
+                    None => break,
                 }
             }
         }
     }
 
+    for runtime in &runtime_channels {
+        runtime.receiver_task.abort();
+    }
     drop(event_sender);
     if let Some(result) = ui_finished {
         result.context("TUI failed")?;
@@ -383,7 +512,16 @@ pub async fn run(args: TuiArgs) -> Result<()> {
     Ok(())
 }
 
-fn open_runtime_sockets(options: &ResolvedOptions) -> Result<(SocketCanBus, SocketCanBus)> {
+fn inspect_controller(options: &ResolvedChannel) -> Result<ControllerSnapshot> {
+    controller_snapshot(&options.interface).with_context(|| {
+        format!(
+            "failed to inspect CAN controller `{}` for channel `{}` before TUI startup",
+            options.interface, options.name
+        )
+    })
+}
+
+fn open_runtime_sockets(options: &ResolvedChannel) -> Result<(SocketCanBus, SocketCanBus)> {
     let receiver = SocketCanBus::open_with_config(&options.interface, options.fd, &options.socket)
         .with_context(|| {
             format!(
@@ -396,23 +534,131 @@ fn open_runtime_sockets(options: &ResolvedOptions) -> Result<(SocketCanBus, Sock
     Ok((receiver, sender))
 }
 
-async fn receive_next(receiver: Option<&mut SocketCanBus>) -> Result<CanFrame> {
-    match receiver {
-        Some(receiver) => receiver.receive().await.map_err(anyhow::Error::new),
-        None => pending::<Result<CanFrame>>().await,
-    }
+fn open_sender(options: &ResolvedChannel) -> Result<SocketCanBus> {
+    SocketCanBus::open_with_config(&options.interface, options.fd, &options.socket)
+        .with_context(|| format!("failed to open TUI send socket on `{}`", options.interface))
+}
+
+fn spawn_receiver(
+    options: ResolvedChannel,
+    generation: u64,
+    initial: Option<SocketCanBus>,
+    events: mpsc::Sender<ReceiverEvent>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut receiver = initial;
+        loop {
+            if receiver.is_none() {
+                match SocketCanBus::open_with_config(
+                    &options.interface,
+                    options.fd,
+                    &options.socket,
+                ) {
+                    Ok(new_receiver) => {
+                        receiver = Some(new_receiver);
+                        if events
+                            .send(ReceiverEvent::Reconnected {
+                                channel: options.name.clone(),
+                                generation,
+                            })
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                    Err(error) => {
+                        if events
+                            .send(ReceiverEvent::Failed {
+                                channel: options.name.clone(),
+                                generation,
+                                error: format!("{error:#}"),
+                            })
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                        tokio::time::sleep(SOCKET_RECONNECT_DELAY).await;
+                        continue;
+                    }
+                }
+            }
+
+            let result = receiver
+                .as_mut()
+                .expect("receiver was opened")
+                .receive()
+                .await;
+            match result {
+                Ok(frame) => {
+                    if events
+                        .send(ReceiverEvent::Frame {
+                            channel: options.name.clone(),
+                            generation,
+                            frame,
+                        })
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+                Err(error) => {
+                    receiver = None;
+                    if events
+                        .send(ReceiverEvent::Failed {
+                            channel: options.name.clone(),
+                            generation,
+                            error: format!("{error:#}"),
+                        })
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    tokio::time::sleep(SOCKET_RECONNECT_DELAY).await;
+                }
+            }
+        }
+    })
+}
+
+fn runtime_channel<'a>(channels: &'a [RuntimeChannel], name: &str) -> Option<&'a RuntimeChannel> {
+    channels.iter().find(|channel| channel.options.name == name)
+}
+
+fn runtime_channel_mut<'a>(
+    channels: &'a mut [RuntimeChannel],
+    name: &str,
+) -> Option<&'a mut RuntimeChannel> {
+    channels
+        .iter_mut()
+        .find(|channel| channel.options.name == name)
+}
+
+fn runtime_channel_index(channels: &[RuntimeChannel], name: &str) -> Option<usize> {
+    channels
+        .iter()
+        .position(|channel| channel.options.name == name)
+}
+
+fn receiver_event_is_current(channels: &[RuntimeChannel], name: &str, generation: u64) -> bool {
+    runtime_channel(channels, name).is_some_and(|channel| channel.generation == generation)
 }
 
 async fn start_periodic(
-    options: &ResolvedOptions,
+    options: &ResolvedChannel,
     request: PeriodicSendRequest,
-    active_schedules: &mut HashMap<u64, ActiveSchedule>,
+    active_schedules: &mut HashMap<(String, u64), ActiveSchedule>,
     events: &mpsc::Sender<RuntimeEvent>,
 ) {
     let entry_id = request.frame.entry_id;
-    if active_schedules.contains_key(&entry_id) {
+    let key = (options.name.clone(), entry_id);
+    if active_schedules.contains_key(&key) {
         send_failure(
             events,
+            &options.name,
             entry_id,
             Some("periodic task is already running".to_owned()),
             Vec::new(),
@@ -425,6 +671,7 @@ async fn start_periodic(
         Err(error) => {
             send_failure(
                 events,
+                &options.name,
                 entry_id,
                 Some(format!("frame validation failed: {error:#}")),
                 Vec::new(),
@@ -434,10 +681,10 @@ async fn start_periodic(
         }
     };
     if let Some(refreshed) = refresh_controller(options) {
-        let constraints = refreshed.channel.capabilities.send_constraints(frame.is_fd);
-        publish_channel_status(events, refreshed).await;
+        let constraints = refreshed.view.capabilities.send_constraints(frame.is_fd);
+        publish_channel_status(events, &options.name, refreshed).await;
         if !constraints.is_empty() {
-            send_failure(events, entry_id, None, constraints).await;
+            send_failure(events, &options.name, entry_id, None, constraints).await;
             return;
         }
     }
@@ -449,6 +696,7 @@ async fn start_periodic(
     ) else {
         send_failure(
             events,
+            &options.name,
             entry_id,
             Some("period must be greater than zero and count must not be zero".to_owned()),
             Vec::new(),
@@ -456,21 +704,24 @@ async fn start_periodic(
         .await;
         return;
     };
-    active_schedules.insert(entry_id, ActiveSchedule { request, schedule });
+    active_schedules.insert(key, ActiveSchedule { request, schedule });
     let _ = events
-        .send(RuntimeEvent::SendTaskStatus(SendTaskStatusView {
-            entry_id,
-            state: SendTaskState::Running,
-            sent: 0,
-            missed_deadlines: 0,
-            error: None,
-        }))
+        .send(RuntimeEvent::SendTaskStatus {
+            channel: options.name.clone(),
+            status: SendTaskStatusView {
+                entry_id,
+                state: SendTaskState::Running,
+                sent: 0,
+                missed_deadlines: 0,
+                error: None,
+            },
+        })
         .await;
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn transmit(
-    options: &ResolvedOptions,
+    options: &ResolvedChannel,
     sender: Option<&SocketCanBus>,
     request: &SendRequest,
     database: Option<&Database>,
@@ -484,6 +735,7 @@ async fn transmit(
         Err(error) => {
             send_failure(
                 events,
+                &options.name,
                 request.entry_id,
                 Some(format!("frame validation failed: {error:#}")),
                 Vec::new(),
@@ -493,16 +745,17 @@ async fn transmit(
         }
     };
     if let Some(refreshed) = refresh_controller(options) {
-        let constraints = refreshed.channel.capabilities.send_constraints(frame.is_fd);
-        publish_channel_status(events, refreshed).await;
+        let constraints = refreshed.view.capabilities.send_constraints(frame.is_fd);
+        publish_channel_status(events, &options.name, refreshed).await;
         if !constraints.is_empty() {
-            send_failure(events, request.entry_id, None, constraints).await;
+            send_failure(events, &options.name, request.entry_id, None, constraints).await;
             return Ok(false);
         }
     }
     let Some(sender) = sender else {
         send_failure(
             events,
+            &options.name,
             request.entry_id,
             Some("CAN channel is reconnecting; try again after recovery".to_owned()),
             Vec::new(),
@@ -513,16 +766,23 @@ async fn transmit(
     if let Err(error) = sender.send(&frame).await {
         let refreshed = refresh_controller(options);
         let constraints = refreshed.as_ref().map_or_else(Vec::new, |refreshed| {
-            refreshed.channel.capabilities.send_constraints(frame.is_fd)
+            refreshed.view.capabilities.send_constraints(frame.is_fd)
         });
         let error_message = diagnose_send_error(
             &error,
             refreshed.as_ref().map(|refreshed| &refreshed.snapshot),
         );
         if let Some(refreshed) = refreshed {
-            publish_channel_status(events, refreshed).await;
+            publish_channel_status(events, &options.name, refreshed).await;
         }
-        send_failure(events, request.entry_id, Some(error_message), constraints).await;
+        send_failure(
+            events,
+            &options.name,
+            request.entry_id,
+            Some(error_message),
+            constraints,
+        )
+        .await;
         return Ok(false);
     }
     if let Some(recorder) = recorder {
@@ -532,13 +792,16 @@ async fn transmit(
         events,
         dropped_events,
         RuntimeEvent::Frame {
-            decoded: decode_view(database, &frame, events).await,
+            decoded: decode_view(database, &options.name, &frame, events).await,
             frame,
         },
     );
     if notify_once {
         let _ = events
-            .send(RuntimeEvent::SendSucceeded(request.entry_id))
+            .send(RuntimeEvent::SendSucceeded {
+                channel: options.name.clone(),
+                entry_id: request.entry_id,
+            })
             .await;
     }
     Ok(true)
@@ -546,16 +809,20 @@ async fn transmit(
 
 async fn send_failure(
     events: &mpsc::Sender<RuntimeEvent>,
+    channel: &str,
     entry_id: u64,
     error: Option<String>,
     constraints: Vec<bustra_core::ChannelConstraint>,
 ) {
     let _ = events
-        .send(RuntimeEvent::SendError(SendFailureView {
-            entry_id: Some(entry_id),
-            error,
-            constraints,
-        }))
+        .send(RuntimeEvent::SendError {
+            channel: channel.to_owned(),
+            failure: SendFailureView {
+                entry_id: Some(entry_id),
+                error,
+                constraints,
+            },
+        })
         .await;
 }
 
@@ -619,23 +886,25 @@ fn should_auto_restart(config: &ControllerConfig, snapshot: &ControllerSnapshot)
 
 async fn publish_controller_refresh(
     events: &mpsc::Sender<RuntimeEvent>,
-    options: &ResolvedOptions,
+    options: &ResolvedChannel,
 ) {
     match controller_snapshot(&options.interface) {
         Ok(snapshot) => {
-            let channel = channel_view(&snapshot, options.fd, options.socket.local_echo);
+            let view = channel_view(&snapshot, options.fd, options.socket.local_echo);
             let _ = events
                 .send(RuntimeEvent::ChannelStatus {
-                    channel,
+                    channel: options.name.clone(),
+                    view,
                     controller: snapshot,
                 })
                 .await;
         }
         Err(error) => {
             let _ = events
-                .send(RuntimeEvent::ControllerError(format!(
-                    "controller refresh failed: {error}"
-                )))
+                .send(RuntimeEvent::ControllerError {
+                    channel: options.name.clone(),
+                    error: format!("controller refresh failed: {error}"),
+                })
                 .await;
         }
     }
@@ -648,19 +917,21 @@ fn channel_view(snapshot: &ControllerSnapshot, fd_socket: bool, local_echo: bool
     }
 }
 
-fn refresh_controller(options: &ResolvedOptions) -> Option<RefreshedController> {
+fn refresh_controller(options: &ResolvedChannel) -> Option<RefreshedController> {
     let snapshot = controller_snapshot(&options.interface).ok()?;
-    let channel = channel_view(&snapshot, options.fd, options.socket.local_echo);
-    Some(RefreshedController { channel, snapshot })
+    let view = channel_view(&snapshot, options.fd, options.socket.local_echo);
+    Some(RefreshedController { view, snapshot })
 }
 
 async fn publish_channel_status(
     events: &mpsc::Sender<RuntimeEvent>,
+    channel: &str,
     refreshed: RefreshedController,
 ) {
     let _ = events
         .send(RuntimeEvent::ChannelStatus {
-            channel: refreshed.channel,
+            channel: channel.to_owned(),
+            view: refreshed.view,
             controller: refreshed.snapshot,
         })
         .await;
@@ -674,23 +945,10 @@ fn resolve_options(args: TuiArgs) -> Result<ResolvedOptions> {
             eprintln!("warning: {warning}");
         }
     }
-    let project_channel = project
-        .as_ref()
-        .and_then(|project| project.channels.first());
-    let project_controller = first_project_controller(project.as_ref());
-    if apply_controller && project_controller.is_none() {
-        bail!("--apply requires controller settings in the first project channel");
+    let channels = resolve_channels(args.interface.as_deref(), args.fd, project.as_ref())?;
+    if apply_controller && channels.iter().all(|channel| channel.controller.is_none()) {
+        bail!("--apply requires controller settings in at least one selected project channel");
     }
-    let send_messages = project
-        .as_ref()
-        .map_or_else(Vec::new, project_send_messages);
-    let interface = args
-        .interface
-        .or_else(|| project_channel.map(|channel| channel.interface.clone()))
-        .context("--interface is required when the project has no channels")?;
-    let fd = args.fd || project_channel.is_some_and(|channel| channel.fd);
-    let socket =
-        project_channel.map_or_else(SocketConfig::default, |channel| channel.socket.clone());
     let visualization = project
         .as_ref()
         .map_or_else(Default::default, |project| project.visualization.clone());
@@ -718,39 +976,73 @@ fn resolve_options(args: TuiArgs) -> Result<ResolvedOptions> {
         })
     });
     Ok(ResolvedOptions {
-        interface,
-        fd,
+        channels,
         dbc,
         output,
-        socket,
         plot,
-        send_messages,
-        project_controller,
         apply_controller,
     })
 }
 
-fn first_project_controller(project: Option<&ProjectConfig>) -> Option<ControllerConfig> {
-    project
-        .and_then(|project| project.channels.first())
-        .map(|channel| channel.controller.clone())
-        .filter(|controller| !controller.is_empty())
+fn resolve_channels(
+    explicit_interface: Option<&str>,
+    force_fd: bool,
+    project: Option<&ProjectConfig>,
+) -> Result<Vec<ResolvedChannel>> {
+    if let Some(interface) = explicit_interface {
+        let channel = project.and_then(|project| project.channels.first());
+        let name = channel.map_or(interface, |channel| channel.name.as_str());
+        let fd = force_fd || channel.is_some_and(|channel| channel.fd);
+        let send_messages =
+            project.map_or_else(Vec::new, |project| channel_send_messages(project, name, fd));
+        return Ok(vec![ResolvedChannel {
+            name: name.to_owned(),
+            interface: interface.to_owned(),
+            fd,
+            socket: channel.map_or_else(SocketConfig::default, |channel| channel.socket.clone()),
+            controller: channel
+                .map(|channel| channel.controller.clone())
+                .filter(|controller| !controller.is_empty()),
+            send_messages,
+        }]);
+    }
+
+    let project = project.context("--interface is required when the project has no channels")?;
+    if project.channels.is_empty() {
+        bail!("--interface is required when the project has no channels");
+    }
+    Ok(project
+        .channels
+        .iter()
+        .map(|channel| {
+            let fd = force_fd || channel.fd;
+            ResolvedChannel {
+                name: channel.name.clone(),
+                interface: channel.interface.clone(),
+                fd,
+                socket: channel.socket.clone(),
+                controller: (!channel.controller.is_empty()).then(|| channel.controller.clone()),
+                send_messages: channel_send_messages(project, &channel.name, fd),
+            }
+        })
+        .collect())
 }
 
-fn project_send_messages(project: &ProjectConfig) -> Vec<SendMessageConfig> {
-    let Some(channel) = project.channels.first() else {
-        return Vec::new();
-    };
+fn channel_send_messages(
+    project: &ProjectConfig,
+    channel_name: &str,
+    channel_fd: bool,
+) -> Vec<SendMessageConfig> {
     project
         .periodic
         .iter()
-        .filter(|message| message.enabled && message.channel == channel.name)
+        .filter(|message| message.enabled && message.channel == channel_name)
         .map(|message| SendMessageConfig {
             name: message.name.clone().unwrap_or_else(|| message.id.clone()),
             id: message.id.clone(),
             data: message.data.clone(),
             mode: SendMode::Periodic,
-            is_fd: channel.fd,
+            is_fd: channel_fd,
             bit_rate_switch: message.brs,
             period_ms: message.period_ms,
             initial_delay_ms: message.initial_delay_ms,
@@ -781,6 +1073,7 @@ fn build_frame(interface: &str, request: &SendRequest) -> Result<CanFrame> {
 
 async fn decode_view(
     database: Option<&Database>,
+    channel: &str,
     frame: &CanFrame,
     events: &mpsc::Sender<RuntimeEvent>,
 ) -> Option<DecodedMessageView> {
@@ -789,7 +1082,10 @@ async fn decode_view(
         Ok(decoded) => decoded.map(convert_decoded),
         Err(error) => {
             let _ = events
-                .send(RuntimeEvent::DecodeError(error.to_string()))
+                .send(RuntimeEvent::DecodeError {
+                    channel: channel.to_owned(),
+                    error: error.to_string(),
+                })
                 .await;
             None
         }
@@ -864,6 +1160,17 @@ mod tests {
         }
     }
 
+    fn test_resolved_channel(name: &str, interface: &str) -> ResolvedChannel {
+        ResolvedChannel {
+            name: name.to_owned(),
+            interface: interface.to_owned(),
+            fd: false,
+            socket: SocketConfig::default(),
+            controller: None,
+            send_messages: Vec::new(),
+        }
+    }
+
     #[test]
     fn builds_valid_raw_send_frames() {
         let frame = build_frame(
@@ -923,7 +1230,7 @@ mod tests {
     }
 
     #[test]
-    fn extracts_first_project_controller_as_tui_draft() {
+    fn extracts_each_project_controller_as_a_channel_draft() {
         let project = parse_project(
             r#"
 channels:
@@ -939,7 +1246,8 @@ channels:
         )
         .unwrap();
 
-        let controller = first_project_controller(Some(&project)).unwrap();
+        let channels = resolve_channels(None, false, Some(&project)).unwrap();
+        let controller = channels[0].controller.as_ref().unwrap();
         assert_eq!(controller.bitrate, Some(500_000));
         assert_eq!(controller.restart_ms, Some(100));
         assert_eq!(controller.modes.get(&ControllerMode::Loopback), Some(&true));
@@ -947,7 +1255,7 @@ channels:
     }
 
     #[test]
-    fn maps_enabled_periodic_frames_for_the_active_project_channel() {
+    fn maps_enabled_periodic_frames_for_each_project_channel() {
         let project = parse_project(
             r#"
 channels:
@@ -961,8 +1269,10 @@ periodic:
         )
         .unwrap();
 
+        let channels = resolve_channels(None, false, Some(&project)).unwrap();
+        assert_eq!(channels.len(), 2);
         assert_eq!(
-            project_send_messages(&project),
+            channels[0].send_messages,
             vec![SendMessageConfig {
                 name: "Heartbeat".to_owned(),
                 id: "0x100".to_owned(),
@@ -975,21 +1285,36 @@ periodic:
                 count: Some(3),
             }]
         );
+        assert_eq!(channels[1].send_messages.len(), 1);
+        assert_eq!(channels[1].send_messages[0].name, "Other");
+    }
+
+    #[test]
+    fn explicit_interface_keeps_single_channel_override_compatibility() {
+        let project = parse_project(
+            r#"
+channels:
+  - { name: primary, interface: can0 }
+  - { name: secondary, interface: can1, fd: true }
+periodic:
+  - { name: First, channel: primary, id: "0x100", data: "", period_ms: 10 }
+  - { name: Second, channel: secondary, id: "0x200", data: "", period_ms: 20 }
+"#,
+        )
+        .unwrap();
+
+        let channels = resolve_channels(Some("vcan9"), false, Some(&project)).unwrap();
+
+        assert_eq!(channels.len(), 1);
+        assert_eq!(channels[0].name, "primary");
+        assert_eq!(channels[0].interface, "vcan9");
+        assert_eq!(channels[0].send_messages.len(), 1);
+        assert_eq!(channels[0].send_messages[0].name, "First");
     }
 
     #[tokio::test]
     async fn starts_a_valid_periodic_task_without_sending_immediately() {
-        let options = ResolvedOptions {
-            interface: "bustra-test-missing0".to_owned(),
-            fd: false,
-            dbc: None,
-            output: None,
-            socket: SocketConfig::default(),
-            plot: PlotConfig::default(),
-            send_messages: Vec::new(),
-            project_controller: None,
-            apply_controller: false,
-        };
+        let options = test_resolved_channel("powertrain", "bustra-test-missing0");
         let request = PeriodicSendRequest {
             frame: SendRequest {
                 entry_id: 7,
@@ -1007,11 +1332,13 @@ periodic:
 
         start_periodic(&options, request, &mut active, &events).await;
 
-        assert!(active.contains_key(&7));
-        assert!(active[&7].schedule.next_deadline().is_some());
-        let Some(RuntimeEvent::SendTaskStatus(status)) = receiver.recv().await else {
+        let key = ("powertrain".to_owned(), 7);
+        assert!(active.contains_key(&key));
+        assert!(active[&key].schedule.next_deadline().is_some());
+        let Some(RuntimeEvent::SendTaskStatus { channel, status }) = receiver.recv().await else {
             panic!("expected periodic running status");
         };
+        assert_eq!(channel, "powertrain");
         assert_eq!(
             status,
             SendTaskStatusView {
@@ -1025,25 +1352,51 @@ periodic:
     }
 
     #[tokio::test]
-    async fn disconnected_receiver_stays_pending_instead_of_ending_runtime() {
-        let result = tokio::time::timeout(Duration::from_millis(10), receive_next(None)).await;
+    async fn identical_entry_ids_do_not_collide_across_channels() {
+        let first = test_resolved_channel("powertrain", "missing0");
+        let second = test_resolved_channel("chassis", "missing1");
+        let request = PeriodicSendRequest {
+            frame: SendRequest {
+                entry_id: 1,
+                id: "0x123".to_owned(),
+                data: String::new(),
+                is_fd: false,
+                bit_rate_switch: false,
+            },
+            period_ms: 100,
+            initial_delay_ms: 0,
+            count: None,
+        };
+        let (events, mut receiver) = mpsc::channel(4);
+        let mut active = HashMap::new();
+
+        start_periodic(&first, request.clone(), &mut active, &events).await;
+        start_periodic(&second, request, &mut active, &events).await;
+
+        assert!(active.contains_key(&("powertrain".to_owned(), 1)));
+        assert!(active.contains_key(&("chassis".to_owned(), 1)));
+        assert_eq!(active.len(), 2);
+        let mut channels = Vec::new();
+        for _ in 0..2 {
+            let Some(RuntimeEvent::SendTaskStatus { channel, .. }) = receiver.recv().await else {
+                panic!("expected periodic status")
+            };
+            channels.push(channel);
+        }
+        channels.sort();
+        assert_eq!(channels, ["chassis", "powertrain"]);
+    }
+
+    #[tokio::test]
+    async fn missing_schedule_deadline_stays_pending() {
+        let result = tokio::time::timeout(Duration::from_millis(10), wait_for_deadline(None)).await;
 
         assert!(result.is_err());
     }
 
     #[tokio::test]
     async fn send_while_reconnecting_reports_failure_without_a_socket() {
-        let options = ResolvedOptions {
-            interface: "bustra-test-missing0".to_owned(),
-            fd: false,
-            dbc: None,
-            output: None,
-            socket: SocketConfig::default(),
-            plot: PlotConfig::default(),
-            send_messages: Vec::new(),
-            project_controller: None,
-            apply_controller: false,
-        };
+        let options = test_resolved_channel("powertrain", "bustra-test-missing0");
         let request = SendRequest {
             entry_id: 17,
             id: "0x123".to_owned(),
@@ -1069,9 +1422,10 @@ periodic:
         .unwrap();
 
         assert!(!sent);
-        let Some(RuntimeEvent::SendError(failure)) = event_receiver.recv().await else {
+        let Some(RuntimeEvent::SendError { channel, failure }) = event_receiver.recv().await else {
             panic!("expected reconnecting send failure");
         };
+        assert_eq!(channel, "powertrain");
         assert_eq!(failure.entry_id, Some(17));
         assert!(
             failure
